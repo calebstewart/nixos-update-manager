@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::cancel::{CancelReason, Canceller};
 use crate::icons::{Icon, Icons, MenuIcon};
-use crate::state::State;
+use crate::state::{Progress, State};
 use crate::troubleshoot::Action;
 use crate::{ApplyMode, Command};
 
@@ -309,5 +309,27 @@ impl ksni::Tray for UpdateTray {
             .into(),
         );
         items
+    }
+}
+
+/// The tray is the worker's frontend. Every call goes through
+/// `Handle::update`, which makes ksni re-read the properties and re-hash
+/// every pixmap -- which is why build progress reaches here pre-throttled.
+impl crate::ui::Ui for ksni::Handle<UpdateTray> {
+    fn set_state(&self, state: State) {
+        self.update(move |tray| tray.set_state(state.clone()));
+    }
+
+    fn progress(&self, progress: &Progress) {
+        let state = State::Building(progress.clone());
+        self.update(move |tray| tray.set_state(state.clone()));
+    }
+
+    fn set_has_error(&self, has_error: bool) {
+        self.update(move |tray| tray.set_has_error(has_error));
+    }
+
+    fn shutdown(&self) {
+        ksni::Handle::shutdown(self);
     }
 }
