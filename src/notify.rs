@@ -236,6 +236,10 @@ impl Slot {
         {
             slot.attempts += 1;
         }
+        // Tests count attempts but never reach the developer's real session.
+        if cfg!(test) {
+            return None;
+        }
         let handle = match n.show() {
             Ok(handle) => handle,
             Err(err) => {
@@ -288,6 +292,9 @@ impl Slot {
 /// gets the notification, just without the shortcut; the tray carries the same
 /// entries either way.
 fn actions_supported() -> bool {
+    if cfg!(test) {
+        return false;
+    }
     notify_rust::get_capabilities()
         .map(|caps| caps.iter().any(|c| c == "actions"))
         .unwrap_or(false)
@@ -472,6 +479,10 @@ impl Notifier {
         #[cfg(test)]
         self.progress_shows
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Tests count the ask but never reach the developer's real session.
+        if cfg!(test) {
+            return None;
+        }
         match n.show() {
             Ok(handle) => Some(ProgressNotification {
                 handle,
@@ -831,5 +842,63 @@ mod tests {
         up.store(true, Ordering::SeqCst);
         wait_until(|| gate.is_open());
         assert_eq!(notifier.status.lock().attempts, 1);
+    }
+
+    /// Open the gate and give the thread an actionable notification spawns
+    /// time to have reached its slot, if it is going to.
+    fn open_and_settle(up: &AtomicBool, gate: &Gate) {
+        up.store(true, Ordering::SeqCst);
+        wait_until(|| gate.is_open());
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    #[test]
+    fn a_failure_cleared_while_held_back_is_never_shown() {
+        let up = Arc::new(AtomicBool::new(false));
+        let gate = flag_gate(&up);
+        let notifier = notifier(gate.clone());
+        notifier.failure("Failed".into(), "body".into());
+        notifier.clear_failure();
+        assert_eq!(gate.queued(), 1);
+
+        open_and_settle(&up, &gate);
+        assert_eq!(notifier.failure.lock().attempts, 0);
+    }
+
+    #[test]
+    fn a_failure_still_current_when_the_server_appears_is_shown() {
+        let up = Arc::new(AtomicBool::new(false));
+        let gate = flag_gate(&up);
+        let notifier = notifier(gate.clone());
+        notifier.failure("Failed".into(), "body".into());
+
+        up.store(true, Ordering::SeqCst);
+        wait_until(|| notifier.failure.lock().attempts == 1);
+        assert_eq!(notifier.failure.lock().attempts, 1);
+    }
+
+    #[test]
+    fn an_offer_taken_up_while_held_back_is_never_shown() {
+        let up = Arc::new(AtomicBool::new(false));
+        let gate = flag_gate(&up);
+        let notifier = notifier(gate.clone());
+        notifier.updates_available(&pending());
+        notifier.clear_pending();
+        assert_eq!(gate.queued(), 1);
+
+        open_and_settle(&up, &gate);
+        assert_eq!(notifier.pending.lock().attempts, 0);
+    }
+
+    #[test]
+    fn an_offer_still_current_when_the_server_appears_is_shown() {
+        let up = Arc::new(AtomicBool::new(false));
+        let gate = flag_gate(&up);
+        let notifier = notifier(gate.clone());
+        notifier.updates_available(&pending());
+
+        up.store(true, Ordering::SeqCst);
+        wait_until(|| notifier.pending.lock().attempts == 1);
+        assert_eq!(notifier.pending.lock().attempts, 1);
     }
 }
