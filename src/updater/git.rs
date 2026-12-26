@@ -37,6 +37,12 @@ pub fn hash_object(dir: &Path, path: &str) -> Result<String> {
     git(dir, &["hash-object", "--", path])
 }
 
+/// The blob id of `path` as committed at `rev` -- the same id
+/// [`hash_object`] gives the file on disk, so the two compare directly.
+pub fn blob_at(repo: &Path, rev: &str, path: &str) -> Result<String> {
+    rev_parse(repo, &format!("{rev}:{path}"))
+}
+
 /// The currently checked-out branch of `repo`, or None when detached.
 pub fn current_branch(repo: &Path) -> Result<Option<String>> {
     let output = Command::new("git")
@@ -181,11 +187,11 @@ pub fn blocked_reason(porcelain: &str, flake: &Path) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A scratch repository with `flake.lock` committed on `main`.
-    fn scratch_repo(name: &str) -> std::path::PathBuf {
+    pub(crate) fn scratch_repo(name: &str) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!("nixos-update-manager-git-test-{name}"));
         let _ = std::fs::remove_dir_all(&root);
         let repo = root.join("flake");
@@ -196,7 +202,7 @@ mod tests {
         repo
     }
 
-    fn commit_all(dir: &Path, message: &str) {
+    pub(crate) fn commit_all(dir: &Path, message: &str) {
         git(dir, &["add", "-A"]).unwrap();
         git(
             dir,
@@ -314,5 +320,34 @@ mod tests {
     #[test]
     fn odd_lines_never_panic() {
         assert_eq!(blocked_reason("M\n??\n x", Path::new("/f")), None);
+    }
+
+    #[test]
+    fn blob_at_matches_hash_object_once_committed() {
+        let repo = scratch_repo("blob-at");
+        let wt = repo.parent().unwrap().join("worktree");
+        ensure_worktree(&repo, &wt, "nixos-update").unwrap();
+        std::fs::write(wt.join("flake.lock"), "checked\n").unwrap();
+        let h = hash_object(&wt, "flake.lock").unwrap();
+        commit_all(&wt, "flake: update inputs");
+        assert_eq!(blob_at(&repo, "nixos-update", "flake.lock").unwrap(), h);
+    }
+
+    /// The precondition of #23: the state in which `merge_back` used to
+    /// report "already merged".
+    #[test]
+    fn a_refresh_leaves_the_branch_on_main_s_lock() {
+        let repo = scratch_repo("reset");
+        let wt = repo.parent().unwrap().join("worktree");
+        ensure_worktree(&repo, &wt, "nixos-update").unwrap();
+        std::fs::write(wt.join("flake.lock"), "checked\n").unwrap();
+        let h = hash_object(&wt, "flake.lock").unwrap();
+        ensure_worktree(&repo, &wt, "nixos-update").unwrap();
+        assert_ne!(hash_object(&wt, "flake.lock").unwrap(), h);
+        assert!(!lock_changed(&wt).unwrap());
+        assert_eq!(
+            blob_at(&repo, "nixos-update", "flake.lock").unwrap(),
+            blob_at(&repo, "main", "flake.lock").unwrap()
+        );
     }
 }
