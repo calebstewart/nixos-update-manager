@@ -253,9 +253,15 @@ mod tests {
         std::fs::write(wt.join("flake.lock"), "checked\n").unwrap();
         std::fs::write(repo.join("flake.lock"), "v2\n").unwrap();
         commit_all(&repo, "bump by hand");
+        // `worktree remove` deletes the admin directory, so a marker in it
+        // survives only an in-place refresh, not a recreate.
+        let admin = git(&wt, &["rev-parse", "--absolute-git-dir"]).unwrap();
+        let marker = Path::new(admin.trim()).join("refreshed-in-place");
+        std::fs::write(&marker, "").unwrap();
 
         ensure_worktree(&repo, &wt, "nixos-update").unwrap();
         assert_at_main(&repo, &wt);
+        assert!(marker.exists(), "the worktree was recreated, not refreshed");
     }
 
     #[test]
