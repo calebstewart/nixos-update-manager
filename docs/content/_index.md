@@ -88,7 +88,7 @@ re-check that finds nothing new all leave it where it was.
   freedesktop icon names are used anywhere, so a broken Qt or GTK icon theme
   cannot leave the tray blank.
 - **Notifications at every transition**, with action buttons where they make
-  sense: Build, Review, Apply now.
+  sense: Build, Apply now, and the two failure-report entries.
 
 ## What it needs
 
