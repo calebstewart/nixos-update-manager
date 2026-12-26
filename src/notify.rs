@@ -1,5 +1,6 @@
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use notify_rust::{ActionResponse, Hint, Notification, NotificationHandle, Timeout, Urgency};
 
@@ -18,6 +19,138 @@ const INFO_TIMEOUT: u32 = 5000;
 /// a moment more to read than an outcome the tray also carries.
 const BLOCKED_TIMEOUT: u32 = 8000;
 
+/// How often the bus is asked whether a notification server has appeared.
+const SERVER_POLL: Duration = Duration::from_millis(500);
+
+/// How long notifications are held back waiting for one. Bounded so that a
+/// session with no notification server at all still gets every notification
+/// attempted (and logged as failed) rather than queued forever.
+const SERVER_WAIT: Duration = Duration::from_secs(60);
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Holds notifications back until a notification server owns
+/// `org.freedesktop.Notifications`, then delivers them in the order they were
+/// asked for.
+///
+/// The daemon starts after `graphical-session.target`, which says nothing about
+/// the notification server, so at login it can be asked to notify before there
+/// is anyone to tell. The blocked notice in particular is sent once, on the
+/// transition, so a failed send is a notification lost for good. The caller is
+/// never blocked: while waiting, [`Gate::run`] only queues, and once a server
+/// has answered it runs the job inline, exactly as if there were no gate.
+#[derive(Clone)]
+struct Gate(Arc<Mutex<GateState>>);
+
+enum GateState {
+    /// No server seen yet; jobs queue here in submission order.
+    Waiting(Vec<Job>),
+    /// A server answered (or `SERVER_WAIT` ran out): jobs run inline.
+    Open,
+}
+
+impl Gate {
+    /// Same poison policy as [`Slot::lock`].
+    fn lock(&self) -> MutexGuard<'_, GateState> {
+        self.0.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Start waiting: `probe` is asked every `poll` until it says a server is
+    /// there or `limit` has passed, and either way the queue is then delivered
+    /// and the gate opens. Does not block the caller.
+    fn start(
+        mut probe: impl FnMut() -> bool + Send + 'static,
+        poll: Duration,
+        limit: Duration,
+    ) -> Self {
+        let gate = Gate(Arc::new(Mutex::new(GateState::Waiting(Vec::new()))));
+        let waiter = gate.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            loop {
+                if probe() {
+                    break;
+                }
+                if started.elapsed() >= limit {
+                    log::warn!(
+                        "no notification server on the session bus after {}s; \
+                         notifications will be attempted anyway",
+                        limit.as_secs()
+                    );
+                    break;
+                }
+                std::thread::sleep(poll);
+            }
+            waiter.drain();
+        });
+        gate
+    }
+
+    /// Deliver the queue, then open. A job queued while an earlier batch is
+    /// being delivered must still run after it and must not be overtaken by an
+    /// inline call, so the state stays `Waiting` until the queue is seen empty
+    /// under the lock. Jobs run outside it: they make D-Bus round trips, and a
+    /// job may itself call [`Gate::run`].
+    fn drain(&self) {
+        loop {
+            let jobs = {
+                let mut state = self.lock();
+                match &mut *state {
+                    GateState::Waiting(jobs) if !jobs.is_empty() => std::mem::take(jobs),
+                    _ => {
+                        *state = GateState::Open;
+                        return;
+                    }
+                }
+            };
+            for job in jobs {
+                // A panicking job must not leave the gate `Waiting` forever,
+                // which would swallow every later notification.
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                    log::warn!("a held-back notification panicked");
+                }
+            }
+        }
+    }
+
+    /// Run `job` now if a server is there, otherwise queue it for when one is.
+    fn run(&self, job: impl FnOnce() + Send + 'static) {
+        let mut state = self.lock();
+        match &mut *state {
+            GateState::Waiting(jobs) => jobs.push(Box::new(job)),
+            GateState::Open => {
+                drop(state);
+                job();
+            }
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        matches!(*self.lock(), GateState::Open)
+    }
+}
+
+/// Whether a notification server answers. `GetServerInformation` rather than
+/// `NameHasOwner`: a server that is D-Bus *activatable* has no owner until the
+/// first call starts it, and this call is what starts it, so such a session
+/// opens the gate on the first probe instead of waiting out `SERVER_WAIT`.
+/// Failures are expected at login and logged at debug only.
+fn server_present() -> bool {
+    match notify_rust::get_server_information() {
+        Ok(_) => true,
+        Err(err) => {
+            log::debug!("no notification server yet: {err}");
+            false
+        }
+    }
+}
+
+fn show_once(n: &Notification) {
+    if let Err(err) = n.show() {
+        log::warn!("notification failed: {err}");
+    }
+}
+
 pub struct Notifier {
     tx: Sender<Command>,
     icons: Arc<Icons>,
@@ -31,6 +164,9 @@ pub struct Notifier {
     /// The last failure, with its report buttons. Closed when a later success
     /// clears the failure the buttons would open.
     failure: Slot,
+    /// Notifications asked for before a notification server is on the bus wait
+    /// here; see [`Gate`].
+    server: Gate,
 }
 
 /// One live notification the daemon takes back down itself.
@@ -69,11 +205,12 @@ impl Slot {
     /// notifications reach the bus from their own thread, so a `clear` on the
     /// worker thread can legitimately land first -- and a notification whose
     /// withdrawal has already happened must then never appear, rather than
-    /// appear un-withdrawable. Pass `None` from the worker thread itself,
-    /// where the ordering is just the call order.
-    fn show(&self, epoch: Option<u64>, n: &Notification) -> Option<u32> {
+    /// appear un-withdrawable. Every show carries the epoch read when it was
+    /// asked for, because the actionable ones are shown from their own thread
+    /// and any of them may be held back by the [`Gate`] until a server appears.
+    fn show(&self, epoch: u64, n: &Notification) -> Option<u32> {
         let mut slot = self.lock();
-        if epoch.is_some_and(|epoch| epoch != slot.epoch) {
+        if epoch != slot.epoch {
             return None;
         }
         let handle = match n.show() {
@@ -147,7 +284,7 @@ fn actions_supported() -> bool {
 /// spawned; a close since then means the offer is already off the table and
 /// nothing is shown at all.
 fn watch(slot: &Slot, epoch: u64, n: &Notification, actions: bool, on_action: impl FnOnce(&str)) {
-    let Some(id) = slot.show(Some(epoch), n) else {
+    let Some(id) = slot.show(epoch, n) else {
         return;
     };
     if !actions {
@@ -208,6 +345,7 @@ impl Notifier {
             status: Slot::default(),
             pending: Slot::default(),
             failure: Slot::default(),
+            server: Gate::start(server_present, SERVER_POLL, SERVER_WAIT),
         }
     }
 
@@ -226,12 +364,9 @@ impl Notifier {
     /// Transient informational notification: an outcome, said once. Nobody
     /// takes these down, so they expire on their own.
     pub fn info(&self, summary: &str, body: &str) {
-        let result = Self::base(&self.icons, Icon::UpToDate, summary, body)
-            .timeout(Timeout::Milliseconds(INFO_TIMEOUT))
-            .show();
-        if let Err(err) = result {
-            log::warn!("notification failed: {err}");
-        }
+        let mut n = Self::base(&self.icons, Icon::UpToDate, summary, body);
+        n.timeout(Timeout::Milliseconds(INFO_TIMEOUT));
+        self.server.run(move || show_once(&n));
     }
 
     /// A stage that is under way: checking, applying. Deliberately *not* on a
@@ -243,7 +378,13 @@ impl Notifier {
     pub fn status(&self, icon: Icon, summary: &str, body: &str) {
         let mut n = Self::base(&self.icons, icon, summary, body);
         n.timeout(Timeout::Never).hint(Hint::Transient(true));
-        let _ = self.status.show(None, &n);
+        let slot = self.status.clone();
+        // Read now, on the worker thread: a banner still held back when its
+        // stage ends must never appear, or nothing would ever close it.
+        let epoch = slot.epoch();
+        self.server.run(move || {
+            let _ = slot.show(epoch, &n);
+        });
     }
 
     /// The stage ended. Whatever follows -- the outcome, a failure -- is its
@@ -256,12 +397,9 @@ impl Notifier {
     /// keeps saying so for as long as it is true, and it is only shown on the
     /// transition, so it expires like `info` under its own icon.
     pub fn blocked(&self, reason: &str) {
-        let result = Self::base(&self.icons, Icon::Blocked, "Update blocked", reason)
-            .timeout(Timeout::Milliseconds(BLOCKED_TIMEOUT))
-            .show();
-        if let Err(err) = result {
-            log::warn!("notification failed: {err}");
-        }
+        let mut n = Self::base(&self.icons, Icon::Blocked, "Update blocked", reason);
+        n.timeout(Timeout::Milliseconds(BLOCKED_TIMEOUT));
+        self.server.run(move || show_once(&n));
     }
 
     /// Persistent error notification, for the errors nothing can be done about
@@ -273,19 +411,21 @@ impl Notifier {
     /// whose end withdraws these -- they report something that already
     /// happened, so they stand until the user dismisses them.
     pub fn error(&self, summary: &str, body: &str) {
-        let result = Self::base(&self.icons, Icon::Error, summary, body)
-            .urgency(Urgency::Critical)
-            .timeout(Timeout::Never)
-            .show();
-        if let Err(err) = result {
-            log::warn!("notification failed: {err}");
-        }
+        let mut n = Self::base(&self.icons, Icon::Error, summary, body);
+        n.urgency(Urgency::Critical).timeout(Timeout::Never);
+        self.server.run(move || show_once(&n));
     }
 
     /// The build's progress. Shown once; the returned handle is updated in
     /// place from then on. `None` when the server refused it, in which case
-    /// the tray is the only progress display.
+    /// the tray is the only progress display. That is also the answer while no
+    /// server is on the bus yet: the handle is returned synchronously, so this
+    /// cannot be held back by the [`Gate`].
     pub fn progress(&self, progress: &Progress) -> Option<ProgressNotification> {
+        if !self.server.is_open() {
+            log::info!("no notification server yet; build progress is shown in the tray only");
+            return None;
+        }
         let mut n = Self::base(
             &self.icons,
             Icon::building(progress.fraction()),
@@ -313,31 +453,33 @@ impl Notifier {
     /// going to the tray. Persistent because it is a question -- which is also
     /// why it has to be withdrawn when the answer stops mattering; see
     /// [`Notifier::clear_failure`]. The action wait blocks, so this lives on
-    /// its own thread.
+    /// its own thread. Held back by the [`Gate`] until a server is on the bus.
     pub fn failure(&self, summary: String, body: String) {
         let tx = self.tx.clone();
         let icons = self.icons.clone();
         let slot = self.failure.clone();
         let epoch = slot.epoch();
-        std::thread::spawn(move || {
-            let actions = actions_supported();
+        self.server.run(move || {
+            std::thread::spawn(move || {
+                let actions = actions_supported();
 
-            let mut n = Self::base(&icons, Icon::Error, &summary, &body);
-            n.urgency(Urgency::Critical).timeout(Timeout::Never);
-            if actions {
-                n.action("report", "Open report");
-                n.action("claude", "Troubleshoot");
-            }
-
-            watch(&slot, epoch, &n, actions, |action| {
-                let action = match action {
-                    "report" => Some(Action::Report),
-                    "claude" => Some(Action::Claude),
-                    _ => None,
-                };
-                if let Some(action) = action {
-                    let _ = tx.send(Command::Troubleshoot(action));
+                let mut n = Self::base(&icons, Icon::Error, &summary, &body);
+                n.urgency(Urgency::Critical).timeout(Timeout::Never);
+                if actions {
+                    n.action("report", "Open report");
+                    n.action("claude", "Troubleshoot");
                 }
+
+                watch(&slot, epoch, &n, actions, |action| {
+                    let action = match action {
+                        "report" => Some(Action::Report),
+                        "claude" => Some(Action::Claude),
+                        _ => None,
+                    };
+                    if let Some(action) = action {
+                        let _ = tx.send(Command::Troubleshoot(action));
+                    }
+                });
             });
         });
     }
@@ -357,7 +499,8 @@ impl Notifier {
     /// blocks, so the whole notification lives on its own short-lived thread.
     ///
     /// One update, one notification: showing the built shape closes the unbuilt
-    /// one it supersedes, because both live in the same slot.
+    /// one it supersedes, because both live in the same slot. Held back by the
+    /// [`Gate`] until a server is on the bus.
     pub fn updates_available(&self, pending: &PendingUpdate) {
         let built = pending.built();
         let (summary, body, action_label) = if built {
@@ -386,24 +529,26 @@ impl Notifier {
         let icons = self.icons.clone();
         let slot = self.pending.clone();
         let epoch = slot.epoch();
-        std::thread::spawn(move || {
-            let actions = actions_supported();
+        self.server.run(move || {
+            std::thread::spawn(move || {
+                let actions = actions_supported();
 
-            let mut n = Self::base(&icons, Icon::UpdatesAvailable, summary, &body);
-            n.timeout(Timeout::Never);
-            if actions {
-                n.action("go", action_label);
-            }
-
-            watch(&slot, epoch, &n, actions, |action| {
-                if action == "go" {
-                    let command = if built {
-                        Command::Apply(ApplyMode::Full)
-                    } else {
-                        Command::Build
-                    };
-                    let _ = tx.send(command);
+                let mut n = Self::base(&icons, Icon::UpdatesAvailable, summary, &body);
+                n.timeout(Timeout::Never);
+                if actions {
+                    n.action("go", action_label);
                 }
+
+                watch(&slot, epoch, &n, actions, |action| {
+                    if action == "go" {
+                        let command = if built {
+                            Command::Apply(ApplyMode::Full)
+                        } else {
+                            Command::Build
+                        };
+                        let _ = tx.send(command);
+                    }
+                });
             });
         });
     }
@@ -424,5 +569,124 @@ impl Notifier {
         self.status.close();
         self.pending.close();
         self.failure.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const POLL: Duration = Duration::from_millis(5);
+    const FOREVER: Duration = Duration::from_secs(60);
+
+    type Log = Arc<Mutex<Vec<u32>>>;
+
+    fn push(log: &Log, n: u32) -> impl FnOnce() + Send + 'static {
+        let log = log.clone();
+        move || log.lock().unwrap().push(n)
+    }
+
+    fn wait_until(mut done: impl FnMut() -> bool) {
+        for _ in 0..400 {
+            if done() {
+                return;
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+
+    fn flag_gate(flag: &Arc<AtomicBool>) -> Gate {
+        let flag = flag.clone();
+        Gate::start(move || flag.load(Ordering::SeqCst), POLL, FOREVER)
+    }
+
+    #[test]
+    fn held_back_notifications_are_delivered_in_order_once_a_server_appears() {
+        let up = Arc::new(AtomicBool::new(false));
+        let gate = flag_gate(&up);
+        let log = Log::default();
+        for n in 1..=3 {
+            gate.run(push(&log, n));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(log.lock().unwrap().is_empty());
+        assert!(!gate.is_open());
+
+        up.store(true, Ordering::SeqCst);
+        wait_until(|| gate.is_open());
+        assert_eq!(*log.lock().unwrap(), [1, 2, 3]);
+        assert!(gate.is_open());
+    }
+
+    #[test]
+    fn run_never_blocks_the_caller_while_waiting() {
+        let gate = Gate::start(|| false, POLL, FOREVER);
+        let log = Log::default();
+        let started = Instant::now();
+        gate.run(push(&log, 1));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_open_gate_runs_inline_on_the_calling_thread() {
+        let gate = Gate::start(|| true, POLL, FOREVER);
+        wait_until(|| gate.is_open());
+        assert!(gate.is_open());
+        let ran_on = Arc::new(Mutex::new(None));
+        let slot = ran_on.clone();
+        gate.run(move || *slot.lock().unwrap() = Some(std::thread::current().id()));
+        assert_eq!(*ran_on.lock().unwrap(), Some(std::thread::current().id()));
+    }
+
+    #[test]
+    fn a_job_queued_during_delivery_still_runs_after_the_earlier_ones() {
+        let up = Arc::new(AtomicBool::new(false));
+        let gate = flag_gate(&up);
+        let log = Log::default();
+        {
+            let inner = gate.clone();
+            let log = log.clone();
+            gate.run(move || {
+                inner.run(push(&log, 3));
+                log.lock().unwrap().push(1);
+            });
+        }
+        gate.run(push(&log, 2));
+        up.store(true, Ordering::SeqCst);
+        wait_until(|| log.lock().unwrap().len() == 3);
+        assert_eq!(*log.lock().unwrap(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn the_gate_opens_anyway_when_no_server_ever_appears() {
+        let gate = Gate::start(|| false, POLL, Duration::from_millis(30));
+        let log = Log::default();
+        gate.run(push(&log, 1));
+        wait_until(|| gate.is_open());
+        assert_eq!(*log.lock().unwrap(), [1]);
+        assert!(gate.is_open());
+    }
+
+    #[test]
+    fn a_panicking_held_back_job_does_not_stall_the_rest() {
+        let up = Arc::new(AtomicBool::new(false));
+        let gate = flag_gate(&up);
+        let log = Log::default();
+        gate.run(|| panic!("a notification that cannot be built"));
+        gate.run(push(&log, 1));
+        up.store(true, Ordering::SeqCst);
+        wait_until(|| gate.is_open());
+        assert_eq!(*log.lock().unwrap(), [1]);
+        assert!(gate.is_open());
+    }
+
+    #[test]
+    fn a_show_whose_slot_was_closed_since_is_suppressed() {
+        let slot = Slot::default();
+        let epoch = slot.epoch();
+        slot.close();
+        assert!(slot.show(epoch, &Notification::new()).is_none());
     }
 }
