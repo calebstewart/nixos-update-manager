@@ -321,4 +321,33 @@ mod tests {
     fn odd_lines_never_panic() {
         assert_eq!(blocked_reason("M\n??\n x", Path::new("/f")), None);
     }
+
+    #[test]
+    fn blob_at_matches_hash_object_once_committed() {
+        let repo = scratch_repo("blob-at");
+        let wt = repo.parent().unwrap().join("worktree");
+        ensure_worktree(&repo, &wt, "nixos-update").unwrap();
+        std::fs::write(wt.join("flake.lock"), "checked\n").unwrap();
+        let h = hash_object(&wt, "flake.lock").unwrap();
+        commit_all(&wt, "flake: update inputs");
+        assert_eq!(blob_at(&repo, "nixos-update", "flake.lock").unwrap(), h);
+    }
+
+    /// The precondition of #23: the state in which `merge_back` used to
+    /// report "already merged".
+    #[test]
+    fn a_refresh_leaves_the_branch_on_main_s_lock() {
+        let repo = scratch_repo("reset");
+        let wt = repo.parent().unwrap().join("worktree");
+        ensure_worktree(&repo, &wt, "nixos-update").unwrap();
+        std::fs::write(wt.join("flake.lock"), "checked\n").unwrap();
+        let h = hash_object(&wt, "flake.lock").unwrap();
+        ensure_worktree(&repo, &wt, "nixos-update").unwrap();
+        assert_ne!(hash_object(&wt, "flake.lock").unwrap(), h);
+        assert!(!lock_changed(&wt).unwrap());
+        assert_eq!(
+            blob_at(&repo, "nixos-update", "flake.lock").unwrap(),
+            blob_at(&repo, "main", "flake.lock").unwrap()
+        );
+    }
 }
