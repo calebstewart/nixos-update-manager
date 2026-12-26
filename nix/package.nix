@@ -53,6 +53,12 @@ rustPlatform.buildRustPackage {
       --replace-fail "@nix@" "${nix}"
   '';
 
+  # wrapGAppsHook4 would otherwise wrap both binaries and fight the manual
+  # wrapProgram below. Taking its arguments by hand instead lets each binary
+  # get only what it needs: the daemon is not a GTK app, and the dialog does
+  # not run git or nix.
+  dontWrapGApps = true;
+
   # git and nix are subprocesses of the daemon. run0 (the privilege path) is
   # deliberately not wrapped in: it must talk to the running system's PID 1,
   # so the system's own copy from the base PATH is the right one.
@@ -61,12 +67,6 @@ rustPlatform.buildRustPackage {
   # palette, and the home-manager module passes a recoloured set on the command
   # line. Keeping them out of the build inputs proper is the point -- a palette
   # change must not recompile the crate.
-  # wrapGAppsHook4 would otherwise wrap both binaries and fight the manual
-  # wrapProgram below. Taking its arguments by hand instead lets each binary
-  # get only what it needs: the daemon is not a GTK app, and the dialog does
-  # not run git or nix.
-  dontWrapGApps = true;
-
   postFixup = ''
     wrapProgram $out/bin/nixos-update-manager \
       --prefix PATH : ${

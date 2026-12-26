@@ -171,8 +171,8 @@ fn watch(slot: &Slot, epoch: u64, n: &Notification, actions: bool, on_action: im
 /// is the only one left standing.
 ///
 /// The `value` hint is the freedesktop convention for a progress bar (0-100),
-/// which some notification daemons draw as a ring around the icon; the body text carries the
-/// same numbers for a server that ignores it.
+/// which some notification daemons draw as a ring around the icon; the body
+/// text carries the same numbers for a server that ignores it.
 pub struct ProgressNotification {
     handle: NotificationHandle,
     icons: Arc<Icons>,

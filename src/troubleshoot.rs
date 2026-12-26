@@ -1,6 +1,6 @@
 //! Turning a failure into something a person (or an agent) can work with.
 //!
-//! When a check or an apply fails, the anyhow chain already carries the failing
+//! When a check, build or apply fails, the anyhow chain already carries the failing
 //! command's stderr, but it only ever reached the journal and a truncated
 //! tooltip. This module records the failure, renders it into one deterministic
 //! Markdown report, and opens that report in the user's terminal -- either in
@@ -51,7 +51,7 @@ impl Operation {
         match self {
             Operation::Check => {
                 "The check runs entirely in the worktree above and builds nothing: it \
-                 fast-forwards the branch onto `main`, runs `nix flake update`, \
+                 resets the branch onto `main`, runs `nix flake update`, \
                  evaluates the old and new `environment.systemPackages` and \
                  `home.packages`, and dry-runs a build of the two installables listed \
                  above. Nothing was applied and `main` was not touched, so the failure \

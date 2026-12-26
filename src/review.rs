@@ -2,10 +2,10 @@
 //!
 //! Structurally this is the same shape as `notify.rs`: it owns a clone of the
 //! worker's `Sender<Command>`, does its blocking work on a detached thread,
-//! and sends an ordinary `Command::Apply`. The dialog therefore gains **no
-//! authority the tray menu does not already have** -- `Worker::apply` and
-//! `do_apply` re-check the pending state, the rev and the out-links exactly as
-//! they do for a menu click.
+//! and sends an ordinary `Command::Build` or `Command::Apply`. The dialog
+//! therefore gains **no authority the tray menu does not already have** --
+//! `Worker::build` and `Worker::apply` re-check the pending state, the rev,
+//! the lock and the out-links exactly as they do for a menu click.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
