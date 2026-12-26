@@ -37,6 +37,10 @@ rustPlatform.buildRustPackage {
     # `g_settings_schema_source_lookup: assertion 'source != NULL' failed`.
     wrapGAppsHook4
   ];
+  # The git.rs tests drive a real git against scratch repositories. It is a
+  # check input only: the daemon gets its git from the wrapper in postFixup.
+  nativeCheckInputs = [ git ];
+
   # gtk4/libadwaita are the dialog's, not the daemon's. Cargo dependencies are
   # per *package*, so both binaries build against them even though only
   # nixos-update-review links the result.

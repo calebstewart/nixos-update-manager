@@ -67,19 +67,24 @@ pub fn ensure_worktree(flake: &Path, worktree: &Path, branch: &str) -> Result<()
         return Ok(());
     }
 
-    let refresh = || -> Result<()> {
-        git(worktree, &["checkout", "-B", branch, "main"])?;
-        git(worktree, &["reset", "--hard", "main"])?;
-        git(worktree, &["clean", "-fdx"])?;
-        Ok(())
-    };
-    if let Err(err) = refresh() {
+    if let Err(err) = refresh_worktree(worktree, branch) {
         // A broken worktree is disposable: recreate it once from scratch.
         log::warn!("worktree refresh failed, recreating: {err:#}");
         let _ = git(flake, &["worktree", "remove", "--force", wt]);
         let _ = git(flake, &["worktree", "prune"]);
         git(flake, &["worktree", "add", "-B", branch, wt, "main"])?;
     }
+    Ok(())
+}
+
+/// Put an existing worktree back at main: `branch` reset onto it, nothing
+/// tracked modified, nothing untracked left. `--force` because the previous
+/// check's lock bump is still on disk, and once main's own lock has moved a
+/// plain checkout refuses to overwrite it.
+fn refresh_worktree(worktree: &Path, branch: &str) -> Result<()> {
+    git(worktree, &["checkout", "--force", "-B", branch, "main"])?;
+    git(worktree, &["reset", "--hard", "main"])?;
+    git(worktree, &["clean", "-fdx"])?;
     Ok(())
 }
 
@@ -178,6 +183,100 @@ pub fn blocked_reason(porcelain: &str, flake: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A scratch repository with `flake.lock` committed on `main`.
+    fn scratch_repo(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("nixos-update-manager-git-test-{name}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("flake");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]).unwrap();
+        std::fs::write(repo.join("flake.lock"), "v1\n").unwrap();
+        commit_all(&repo, "init");
+        repo
+    }
+
+    fn commit_all(dir: &Path, message: &str) {
+        git(dir, &["add", "-A"]).unwrap();
+        git(
+            dir,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                message,
+            ],
+        )
+        .unwrap();
+    }
+
+    fn assert_at_main(repo: &Path, worktree: &Path) {
+        assert_eq!(
+            rev_parse(worktree, "HEAD").unwrap(),
+            rev_parse(repo, "main").unwrap()
+        );
+        assert_eq!(
+            current_branch(worktree).unwrap().as_deref(),
+            Some("nixos-update")
+        );
+        assert_eq!(status_porcelain(worktree).unwrap(), "");
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("flake.lock")).unwrap(),
+            std::fs::read_to_string(repo.join("flake.lock")).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_checked_lock_does_not_block_a_refresh_after_main_moved() {
+        let repo = scratch_repo("moved");
+        let wt = repo.parent().unwrap().join("worktree");
+        ensure_worktree(&repo, &wt, "nixos-update").unwrap();
+        std::fs::write(wt.join("flake.lock"), "checked\n").unwrap();
+        std::fs::write(repo.join("flake.lock"), "v2\n").unwrap();
+        commit_all(&repo, "bump by hand");
+
+        refresh_worktree(&wt, "nixos-update").unwrap();
+        assert_at_main(&repo, &wt);
+    }
+
+    #[test]
+    fn ensure_worktree_refreshes_in_place_after_main_moved() {
+        let repo = scratch_repo("in-place");
+        let wt = repo.parent().unwrap().join("worktree");
+        ensure_worktree(&repo, &wt, "nixos-update").unwrap();
+        std::fs::write(wt.join("flake.lock"), "checked\n").unwrap();
+        std::fs::write(repo.join("flake.lock"), "v2\n").unwrap();
+        commit_all(&repo, "bump by hand");
+
+        ensure_worktree(&repo, &wt, "nixos-update").unwrap();
+        assert_at_main(&repo, &wt);
+    }
+
+    #[test]
+    fn a_refresh_drops_a_stale_branch_commit_and_stray_files() {
+        let repo = scratch_repo("stale");
+        let wt = repo.parent().unwrap().join("worktree");
+        ensure_worktree(&repo, &wt, "nixos-update").unwrap();
+        std::fs::write(wt.join("flake.lock"), "committed but never merged\n").unwrap();
+        commit_all(&wt, "flake: update inputs");
+        std::fs::write(wt.join("flake.lock"), "checked again\n").unwrap();
+        std::fs::write(wt.join("stray.nix"), "").unwrap();
+        std::fs::write(repo.join("flake.lock"), "v2\n").unwrap();
+        std::fs::write(repo.join("stray.nix"), "tracked on main now\n").unwrap();
+        commit_all(&repo, "bump by hand");
+
+        refresh_worktree(&wt, "nixos-update").unwrap();
+        assert_at_main(&repo, &wt);
+        std::fs::write(wt.join("leftover"), "").unwrap();
+        refresh_worktree(&wt, "nixos-update").unwrap();
+        assert!(!wt.join("leftover").exists());
+    }
 
     #[test]
     fn a_clean_checkout_is_not_blocked() {
