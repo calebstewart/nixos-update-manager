@@ -37,6 +37,12 @@ pub fn hash_object(dir: &Path, path: &str) -> Result<String> {
     git(dir, &["hash-object", "--", path])
 }
 
+/// The blob id of `path` as committed at `rev` -- the same id
+/// [`hash_object`] gives the file on disk, so the two compare directly.
+pub fn blob_at(repo: &Path, rev: &str, path: &str) -> Result<String> {
+    rev_parse(repo, &format!("{rev}:{path}"))
+}
+
 /// The currently checked-out branch of `repo`, or None when detached.
 pub fn current_branch(repo: &Path) -> Result<Option<String>> {
     let output = Command::new("git")

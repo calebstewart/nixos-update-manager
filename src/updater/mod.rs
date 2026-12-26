@@ -531,7 +531,12 @@ impl Worker {
                 let home_ok = std::fs::canonicalize(self.cfg.result_home())
                     .map(|path| path == Path::new(home_path))
                     .unwrap_or(false);
-                system_ok && home_ok
+                // The out-links prove what was built, not that its lock
+                // survived: a check that failed after resetting the worktree
+                // leaves the links but not the lock, and applying that would
+                // switch the system with nothing to merge into `main`. The
+                // honest answer is a fresh check, as for the unbuilt case.
+                system_ok && home_ok && self.worktree_has_update_lock(p)?
             }
             // Unbuilt: the updated lock exists only in the worktree. If it is
             // gone, the honest answer is a fresh check -- not another `flake
@@ -714,6 +719,20 @@ impl Worker {
         }
         std::fs::write(worktree.join("flake.lock"), lock).context("restoring flake.lock")?;
         Ok(git::hash_object(&worktree, "flake.lock")? == pending.lock_hash)
+    }
+
+    /// Does the worktree still hold the update's lock? Every check starts by
+    /// resetting the worktree onto `main`, so a check that failed after that left
+    /// a pending update -- built or not -- with nothing to merge.
+    fn worktree_has_update_lock(&self, p: &PendingUpdate) -> Result<bool> {
+        let worktree = self.cfg.worktree();
+        if !worktree.join("flake.lock").is_file() {
+            return Ok(false);
+        }
+        let actual = git::hash_object(&worktree, "flake.lock")?;
+        is_update_lock(&actual, &p.lock_hash, || {
+            git::blob_at(&self.cfg.flake, &p.main_rev, "flake.lock")
+        })
     }
 
     /// Evaluation only: nothing is downloaded or built. Cheap enough to run
@@ -1111,6 +1130,18 @@ impl Worker {
             });
         }
 
+        // The out-links say what was built, not that its lock is still there to
+        // merge: a check that failed after resetting the worktree leaves the
+        // first without the second, and the system would be switched with
+        // nothing to fast-forward into main.
+        if !self.worktree_has_update_lock(p)? {
+            return Ok(ApplyOutcome::Stale {
+                message:
+                    "The checked lock file is gone from the worktree; run Check for updates again."
+                        .to_string(),
+            });
+        }
+
         let mut os_done = self.os_done(&system_path);
         let mut home_done = self.home_done(&home_path);
         let mut caveats = Vec::new();
@@ -1149,7 +1180,7 @@ impl Worker {
         // generation contains a new daemon binary, so activating it can
         // restart this very service, and the merge must not be lost.
         if os_done && (home_done || mode.includes_home()) {
-            if let Err(err) = self.merge_back(&p.main_rev) {
+            if let Err(err) = self.merge_back(p) {
                 caveats.push(format!(
                     "The update was applied, but flake.lock could not be fast-forwarded into \
                      main ({err:#}). Merge branch '{}' manually.",
@@ -1274,12 +1305,26 @@ impl Worker {
         bail!("system {action} failed:\n{}", stderr.trim());
     }
 
-    fn merge_back(&self, main_rev: &str) -> Result<()> {
+    fn merge_back(&self, p: &PendingUpdate) -> Result<()> {
         let flake = &self.cfg.flake;
         let worktree = self.cfg.worktree();
 
         if git::lock_changed(&worktree)? {
             git::commit_lock(&worktree)?;
+        }
+        // Whatever is about to land on main -- or already has -- must be the
+        // update's lock. A worktree reset by a later check leaves the branch
+        // sitting on main with main's own lock, which would otherwise read as
+        // "already merged" below.
+        let branch_lock = git::blob_at(flake, &self.cfg.branch, "flake.lock")?;
+        if !is_update_lock(&branch_lock, &p.lock_hash, || {
+            git::blob_at(flake, &p.main_rev, "flake.lock")
+        })? {
+            bail!(
+                "branch '{}' does not carry the checked flake.lock (the worktree was reset \
+                 by a later check); nothing was merged",
+                self.cfg.branch
+            );
         }
         // Already merged by an earlier, partially completed apply.
         if git::rev_parse(flake, "main")? == git::rev_parse(flake, &self.cfg.branch)? {
@@ -1288,10 +1333,31 @@ impl Worker {
         if git::path_dirty(flake, "flake.lock")? {
             bail!("flake.lock was modified locally during the apply");
         }
-        if git::rev_parse(flake, "main")? != main_rev {
+        if git::rev_parse(flake, "main")? != p.main_rev {
             bail!("main moved during the apply");
         }
         git::merge_back(flake, &self.cfg.branch)
+    }
+}
+
+/// Is `actual` (a `flake.lock` blob id) the lock of the update identified by
+/// `lock_hash`?
+///
+/// A state.json written before `lock_hash` existed has it empty (it is
+/// `#[serde(default)]`). That update cannot be identified exactly, so the
+/// best available answer is whether `actual` is *a* lock bump at all: it must
+/// differ from the lock committed at the update's `main_rev`, which `base`
+/// yields. `base` is only called in that case, so the ordinary path costs no
+/// extra git call.
+fn is_update_lock(
+    actual: &str,
+    lock_hash: &str,
+    base: impl FnOnce() -> Result<String>,
+) -> Result<bool> {
+    if lock_hash.is_empty() {
+        Ok(actual != base()?)
+    } else {
+        Ok(actual == lock_hash)
     }
 }
 
@@ -1390,6 +1456,47 @@ fn truncate(message: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The restart case of #23: a check that fails after `ensure_worktree`
+    /// leaves the out-links but resets the worktree lock to main's.
+    #[test]
+    fn a_built_update_whose_lock_was_reset_is_not_restored() {
+        let r = is_update_lock("main-lock", "checked-lock", || Ok("main-lock".into()));
+        assert!(!r.unwrap());
+    }
+
+    #[test]
+    fn the_checked_lock_is_the_update_lock() {
+        let r = is_update_lock("checked", "checked", || {
+            panic!("base must not be read when lock_hash is known")
+        });
+        assert!(r.unwrap());
+    }
+
+    #[test]
+    fn a_lock_from_another_check_is_not_the_update_lock() {
+        let r = is_update_lock("other", "checked", || {
+            panic!("base must not be read when lock_hash is known")
+        });
+        assert!(!r.unwrap());
+    }
+
+    /// `lock_hash` is `#[serde(default)]`; a state.json from before it existed
+    /// must still restore.
+    #[test]
+    fn a_state_file_without_lock_hash_accepts_any_lock_bump() {
+        assert!(is_update_lock("bumped", "", || Ok("base".into())).unwrap());
+    }
+
+    #[test]
+    fn a_state_file_without_lock_hash_still_refuses_main_s_own_lock() {
+        assert!(!is_update_lock("base", "", || Ok("base".into())).unwrap());
+    }
+
+    #[test]
+    fn a_failure_to_read_the_base_lock_is_an_error_not_an_answer() {
+        assert!(is_update_lock("x", "", || Err(anyhow!("boom"))).is_err());
+    }
 
     #[test]
     fn the_failed_units_warning_quotes_switch_to_configurations_list() {
