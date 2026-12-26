@@ -74,7 +74,7 @@ finds nothing new, or a reboot leaves it where it was.
 - Its own icon set, recoloured per state from a small set of colours, with no
   dependency on the ambient icon theme.
 - Desktop notifications at every transition, with action buttons where they
-  make sense (Build, Apply now, Review).
+  make sense (Build, Apply now, and the two failure-report entries).
 
 ## Requirements
 
@@ -205,23 +205,26 @@ The home-manager module's `icons.*` options are the same knobs.
 
 ## Command line
 
-The daemon is normally started by the module, but runs by hand too. Every flag
-has an environment-variable equivalent for use in a unit file:
+The daemon is normally started by the module, but runs by hand too. Most flags
+have an environment-variable equivalent for use in a unit file; the
+[command-line reference](https://calebstew.art/nixos-update-manager/configuration/#command-line)
+lists them.
 
 ```
 nixos-update-manager --flake ~/nixos [--branch nixos-update] [--host NAME] [--user NAME]
     [--icon-dir DIR] [--terminal CMD] [--terminal-arg ARG]... [--editor CMD]
-    [--claude PATH] [--check-interval SPAN] [--auto-build] [--cache-dir DIR]
+    [--claude PATH] [--review-dialog PATH] [--check-interval SPAN] [--auto-build]
+    [--cache-dir DIR]
 ```
 
 ## Development
 
 ```bash
 nix develop            # cargo, rustc, clippy, rustfmt, rust-analyzer and the GTK stack
-cargo test             # 70 unit tests, no network or store access needed
+cargo test             # unit tests, no network or store access needed
 cargo clippy
 nix fmt                # nixfmt for *.nix, rustfmt for *.rs
-nix flake check        # builds both packages (running the tests) and checks formatting
+nix flake check        # builds both packages (running the tests) and the docs, checks formatting
 ```
 
 The dev shell exports `NIXOS_UPDATE_APPLY_HELPER` and `NIXOS_UPDATE_ICON_DIR`
