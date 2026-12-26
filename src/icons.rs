@@ -1,7 +1,7 @@
 //! The daemon's own status art.
 //!
-//! The icons are rendered to PNG by a separate derivation
-//! (`pkgs/update-manager-icons`) and handed to us as an icon-theme root, so
+//! The icons are rendered to PNG by a separate derivation (`nix/icons.nix`)
+//! and handed to us as an icon-theme root, so
 //! recolouring them never rebuilds this crate. We serve them to the tray as
 //! pixmaps rather than by name: an SNI host resolves names against whatever
 //! icon theme it happens to have, which is exactly the dependency this is
@@ -74,7 +74,7 @@ impl Icon {
         Icon::Building((fraction.clamp(0.0, 1.0) * steps).round() as u8)
     }
 
-    /// File stem, matching the SVG sources in `pkgs/update-manager-icons`.
+    /// File stem, matching the SVG sources in `icons/`.
     fn slug(self) -> String {
         match self {
             Icon::Idle => "idle".to_string(),

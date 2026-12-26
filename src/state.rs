@@ -3,9 +3,9 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-// Counts and Summary live in the shared library because the review dialog
-// renders them too; they are re-exported here so the daemon's own modules can
-// keep using `state::Summary`.
+// Summary lives in the shared library because the review dialog renders it
+// too; it is re-exported here so the daemon's own modules can keep using
+// `state::Summary`.
 pub use nixos_update_manager::Summary;
 
 use nixos_update_manager::{
