@@ -1360,3 +1360,68 @@ fn quiet_movement_on_top_of_an_unannounced_auto_build_update_still_notifies() {
     assert!(second.contains(&Seen::UpdatesAvailable { built: true }));
     assert!(pending_of(&worker).built());
 }
+
+/// Guards the restart path on a main branch that is not `main`: a failed
+/// `rev_parse` there maps to Stale and silently drops the pending update.
+#[test]
+fn a_built_update_on_another_main_branch_survives_a_restart() {
+    let (worker, _log, _s) = built_on("e2e-trunk-restore-built", "trunk");
+    let before = pending_of(&worker);
+    let (mut worker, log) = restart(&worker);
+
+    worker.restore();
+
+    assert_eq!(take(&log), vec![Seen::State("UpdatesAvailable")]);
+    assert_eq!(pending_of(&worker), before);
+}
+
+/// The same for an unbuilt update, which also goes through the worktree
+/// lock check.
+#[test]
+fn an_unbuilt_update_on_another_main_branch_survives_a_restart() {
+    let (worker, _log, _s) = checked_on("e2e-trunk-restore-unbuilt", "trunk");
+    let before = pending_of(&worker);
+    let (mut worker, log) = restart(&worker);
+
+    worker.restore();
+
+    assert_eq!(take(&log), vec![Seen::State("UpdatesAvailable")]);
+    assert_eq!(pending_of(&worker), before);
+}
+
+/// A re-check of the same update after a restart goes through
+/// `restore_worktree_lock`: on another main branch it must still say
+/// "unchanged" rather than fail or offer the update afresh.
+#[test]
+fn a_re_check_after_a_restart_on_another_main_branch_is_unchanged() {
+    let (worker, _log, _s) = checked_on("e2e-trunk-recheck", "trunk");
+    let before = pending_of(&worker);
+    let (mut worker, log) = restart(&worker);
+    worker.restore();
+    take(&log);
+
+    worker.check(Trigger::Manual);
+
+    assert_eq!(pending_of(&worker), before);
+    assert!(take(&log)
+        .iter()
+        .any(|s| matches!(s, Seen::Info(t, _) if t == "No new changes")));
+}
+
+/// A scheduled check that hits the API rate limit puts a pending update back
+/// through `restore_worktree_lock`. On another main branch that must still
+/// find the branch, or the update is silently discarded.
+#[test]
+fn a_rate_limited_check_keeps_a_pending_update_on_another_main_branch() {
+    let (mut worker, _log, s) = checked_on("e2e-trunk-rate-limit", "trunk");
+    let before = pending_of(&worker);
+    s.knob(
+        "update.fail",
+        "error: unable to download: HTTP error 403 (API rate limit exceeded)\n",
+    );
+
+    worker.check(Trigger::Scheduled);
+
+    assert_eq!(pending_of(&worker), before);
+    assert!(worker.cfg.state_file().exists());
+}

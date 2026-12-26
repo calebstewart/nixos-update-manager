@@ -26,6 +26,13 @@ pub fn rev_parse(repo: &Path, rev: &str) -> Result<String> {
     git(repo, &["rev-parse", "--verify", rev])
 }
 
+/// The fully qualified ref of the local branch `name`. Resolving this rather
+/// than the bare name makes a missing branch an error instead of letting
+/// `name` fall through to a tag, a remote-tracking ref or `HEAD`.
+pub fn branch_ref(name: &str) -> String {
+    format!("refs/heads/{name}")
+}
+
 /// Does `path` have uncommitted (staged or unstaged) changes in `repo`?
 pub fn path_dirty(repo: &Path, path: &str) -> Result<bool> {
     Ok(!git(repo, &["status", "--porcelain", "--", path])?.is_empty())
@@ -70,7 +77,10 @@ pub fn ensure_worktree(flake: &Path, worktree: &Path, branch: &str, main: &str) 
         .ok_or_else(|| anyhow!("worktree path is not valid UTF-8"))?;
 
     if !worktree.join(".git").exists() {
-        git(flake, &["worktree", "add", "-B", branch, wt, main])?;
+        git(
+            flake,
+            &["worktree", "add", "-B", branch, wt, &branch_ref(main)],
+        )?;
         return Ok(());
     }
 
@@ -79,7 +89,10 @@ pub fn ensure_worktree(flake: &Path, worktree: &Path, branch: &str, main: &str) 
         log::warn!("worktree refresh failed, recreating: {err:#}");
         let _ = git(flake, &["worktree", "remove", "--force", wt]);
         let _ = git(flake, &["worktree", "prune"]);
-        git(flake, &["worktree", "add", "-B", branch, wt, main])?;
+        git(
+            flake,
+            &["worktree", "add", "-B", branch, wt, &branch_ref(main)],
+        )?;
     }
     Ok(())
 }
@@ -89,8 +102,11 @@ pub fn ensure_worktree(flake: &Path, worktree: &Path, branch: &str, main: &str) 
 /// check's lock bump is still on disk, and once main's own lock has moved a
 /// plain checkout refuses to overwrite it.
 fn refresh_worktree(worktree: &Path, branch: &str, main: &str) -> Result<()> {
-    git(worktree, &["checkout", "--force", "-B", branch, main])?;
-    git(worktree, &["reset", "--hard", main])?;
+    git(
+        worktree,
+        &["checkout", "--force", "-B", branch, &branch_ref(main)],
+    )?;
+    git(worktree, &["reset", "--hard", &branch_ref(main)])?;
     git(worktree, &["clean", "-fdx"])?;
     Ok(())
 }
@@ -131,7 +147,7 @@ pub fn merge_back(flake: &Path, branch: &str, main: &str) -> Result<()> {
         git(flake, &["merge", "--ff-only", branch])?;
     } else {
         // Not on main: fast-forward the ref without touching the working tree.
-        let refspec = format!("{branch}:{main}");
+        let refspec = format!("{branch}:{}", branch_ref(main));
         git(flake, &["fetch", ".", &refspec])?;
     }
     Ok(())
@@ -432,5 +448,37 @@ pub(crate) mod tests {
             blob_at(&repo, "nixos-update", "flake.lock").unwrap(),
             blob_at(&repo, "main", "flake.lock").unwrap()
         );
+    }
+
+    /// The recreate-after-a-failed-refresh fallback has its own start point.
+    /// The refresh is broken by a stale index lock.
+    #[test]
+    fn a_broken_worktree_is_recreated_from_a_main_branch_of_any_name() {
+        let repo = scratch_repo_on("trunk-recreate", "trunk");
+        let wt = repo.parent().unwrap().join("worktree");
+        ensure_worktree(&repo, &wt, "nixos-update", "trunk").unwrap();
+        std::fs::write(repo.join(".git/worktrees/worktree/index.lock"), "").unwrap();
+        assert!(refresh_worktree(&wt, "nixos-update", "trunk").is_err());
+
+        ensure_worktree(&repo, &wt, "nixos-update", "trunk").unwrap();
+        assert_eq!(
+            rev_parse(&wt, "HEAD").unwrap(),
+            rev_parse(&repo, "trunk").unwrap()
+        );
+        assert!(rev_parse(&repo, "main").is_err());
+    }
+
+    /// The name is a local branch or nothing: `HEAD` and a remote-tracking
+    /// name are revisions, not branches, and must not be followed or created.
+    #[test]
+    fn a_main_branch_that_is_only_a_revision_is_an_error_not_a_new_ref() {
+        let repo = scratch_repo_on("not-a-branch", "trunk");
+        let wt = repo.parent().unwrap().join("worktree");
+        let head = rev_parse(&repo, "HEAD").unwrap();
+        git(&repo, &["update-ref", "refs/remotes/origin/trunk", &head]).unwrap();
+        for bad in ["HEAD", "origin/trunk"] {
+            assert!(ensure_worktree(&repo, &wt, "nixos-update", bad).is_err());
+            assert!(rev_parse(&repo, &branch_ref(bad)).is_err(), "{bad}");
+        }
     }
 }

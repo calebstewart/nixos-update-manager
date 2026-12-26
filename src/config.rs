@@ -176,11 +176,32 @@ fn sibling_dialog() -> Option<PathBuf> {
     candidate.exists().then_some(candidate)
 }
 
+/// Refuse a value that is not the name of a local branch. The name reaches
+/// `rev-parse`, `worktree add` and a `fetch .` refspec, which accept any
+/// revision: `HEAD` or `origin/trunk` would check fine and then make the
+/// apply create a stray local branch of that name while the user's real
+/// branch never got the lock.
+fn check_branch_name(flag: &str, name: &str) -> Result<()> {
+    if name.is_empty() {
+        bail!("{flag} must not be empty");
+    }
+    if name == "HEAD" || name.starts_with("refs/") || name.starts_with('-') {
+        bail!("{flag} '{name}' is not a local branch name");
+    }
+    let out = std::process::Command::new("git")
+        .args(["check-ref-format", "--branch", name])
+        .output()
+        .context("failed to run git check-ref-format")?;
+    // `--branch` also expands `@{-1}` and friends; the name must be literal.
+    if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != name {
+        bail!("{flag} '{name}' is not a valid branch name");
+    }
+    Ok(())
+}
+
 impl Args {
     pub fn resolve(self) -> Result<Config> {
-        if self.main_branch.is_empty() {
-            bail!("--main-branch must not be empty");
-        }
+        check_branch_name("--main-branch", &self.main_branch)?;
         if self.main_branch == self.branch {
             bail!(
                 "--main-branch and --branch are both '{}'; the update branch must be \
@@ -439,6 +460,56 @@ mod tests {
         ]);
         let err = args.resolve().unwrap_err();
         assert!(format!("{err:#}").contains("--main-branch"), "{err:#}");
+    }
+
+    /// Names that git would accept as a revision but that are not a local
+    /// branch must be refused: the apply would otherwise create a stray
+    /// branch of that name and report success with the lock unmerged.
+    #[test]
+    fn a_main_branch_that_is_not_a_branch_name_is_refused() {
+        for bad in ["HEAD", "refs/heads/trunk", "-x", "a..b", "@{-1}", "x y"] {
+            let args = Args::parse_from([
+                "nixos-update-manager",
+                "--flake",
+                "/x",
+                "--host",
+                "h",
+                "--user",
+                "u",
+                "--cache-dir",
+                "/tmp/x",
+                &format!("--main-branch={bad}"),
+            ]);
+            let err = args.resolve().unwrap_err();
+            assert!(
+                format!("{err:#}").contains("--main-branch"),
+                "{bad}: {err:#}"
+            );
+        }
+    }
+
+    /// `resolve()` is the only thing between the flag and the worker's
+    /// `Config`; every worker test builds that by hand.
+    #[test]
+    fn resolve_carries_the_main_branch_into_the_config() {
+        let args = Args::parse_from([
+            "nixos-update-manager",
+            "--flake",
+            "/x",
+            "--host",
+            "h",
+            "--user",
+            "u",
+            "--cache-dir",
+            "/tmp/x",
+            "--main-branch",
+            "trunk",
+        ]);
+        let _guard = crate::test_support::env_lock();
+        if std::env::var_os("HOME").is_none() {
+            std::env::set_var("HOME", "/tmp");
+        }
+        assert_eq!(args.resolve().unwrap().main_branch, "trunk");
     }
 
     /// There is no sensible default for the checkout, so the daemon refuses

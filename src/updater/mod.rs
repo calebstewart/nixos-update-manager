@@ -516,7 +516,7 @@ impl Worker {
                 return Ok(Persisted::Applied);
             }
         }
-        if git::rev_parse(&self.cfg.flake, &self.cfg.main_branch)? != p.main_rev {
+        if git::rev_parse(&self.cfg.flake, &git::branch_ref(&self.cfg.main_branch))? != p.main_rev {
             return Ok(Persisted::Stale);
         }
         let pending = match (&p.system_path, &p.home_path) {
@@ -728,7 +728,8 @@ impl Worker {
     /// and `flake.lock` hashing to `lock_hash`.
     fn restore_worktree_lock(&self, pending: &PendingUpdate, lock: &[u8]) -> Result<bool> {
         let worktree = self.cfg.worktree();
-        if git::rev_parse(&self.cfg.flake, &self.cfg.main_branch)? != pending.main_rev
+        if git::rev_parse(&self.cfg.flake, &git::branch_ref(&self.cfg.main_branch))?
+            != pending.main_rev
             || git::rev_parse(&worktree, "HEAD")? != pending.main_rev
         {
             return Ok(false);
@@ -752,7 +753,7 @@ impl Worker {
         let flake = &self.cfg.flake;
         let worktree = self.cfg.worktree();
 
-        let main_rev = git::rev_parse(flake, &self.cfg.main_branch)?;
+        let main_rev = git::rev_parse(flake, &git::branch_ref(&self.cfg.main_branch))?;
         git::ensure_worktree(flake, &worktree, &self.cfg.branch, &self.cfg.main_branch)?;
 
         // The old side first, while the worktree still sits at main.
@@ -898,7 +899,7 @@ impl Worker {
         let flake = &self.cfg.flake;
         let worktree = self.cfg.worktree();
 
-        if git::rev_parse(flake, &self.cfg.main_branch)? != p.main_rev {
+        if git::rev_parse(flake, &git::branch_ref(&self.cfg.main_branch))? != p.main_rev {
             return Ok(BuildOutcome::Stale {
                 message: format!(
                     "{} moved since the last check; run Check for updates again.",
@@ -1121,7 +1122,7 @@ impl Worker {
     fn do_apply(&self, p: &PendingUpdate, mode: ApplyMode) -> Result<ApplyOutcome> {
         let flake = &self.cfg.flake;
 
-        if git::rev_parse(flake, &self.cfg.main_branch)? != p.main_rev {
+        if git::rev_parse(flake, &git::branch_ref(&self.cfg.main_branch))? != p.main_rev {
             return Ok(ApplyOutcome::Stale {
                 message: format!(
                     "{} moved since the last check; run Check for updates again.",
@@ -1372,13 +1373,13 @@ fn merge_lock(
         );
     }
     // Already merged by an earlier, partially completed apply.
-    if git::rev_parse(flake, main)? == git::rev_parse(flake, branch)? {
+    if git::rev_parse(flake, &git::branch_ref(main))? == git::rev_parse(flake, branch)? {
         return Ok(());
     }
     if git::path_dirty(flake, "flake.lock")? {
         bail!("flake.lock was modified locally during the apply");
     }
-    if git::rev_parse(flake, main)? != p.main_rev {
+    if git::rev_parse(flake, &git::branch_ref(main))? != p.main_rev {
         bail!("{main} moved during the apply");
     }
     git::merge_back(flake, branch, main)
