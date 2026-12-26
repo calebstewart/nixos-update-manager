@@ -176,15 +176,12 @@ mod tests {
     /// Write an executable stand-in for the dialog: it echoes the request it
     /// was given to a side file, then prints `body` as its answer.
     fn fake_dialog(name: &str, body: &str) -> (PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = std::env::temp_dir().join(format!("nixos-update-review-test-{name}"));
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = crate::test_support::scratch_dir(&format!("review-{name}"));
         let script = dir.join("dialog.sh");
         let seen = dir.join("seen.json");
-        std::fs::write(
+        crate::test_support::write_executable(
             &script,
-            format!(
+            &format!(
                 "#!/bin/sh\ncat > {}\n{}\n",
                 seen.display(),
                 if body.is_empty() {
@@ -193,9 +190,7 @@ mod tests {
                     format!("printf '%s\\n' '{body}'")
                 }
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         (script, seen)
     }
 

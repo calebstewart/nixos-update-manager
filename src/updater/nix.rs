@@ -161,17 +161,13 @@ pub fn diff_closures(old: &Path, new: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
 
     /// A stand-in nix: prints a canned record stream, then either exits or
     /// sleeps so a cancel has something to interrupt.
     fn fake_nix(name: &str, script: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join("nixos-update-manager-nix-test");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = crate::test_support::scratch_dir("nix").join(name);
+        crate::test_support::write_executable(&path, &format!("#!/bin/sh\n{script}"));
         path
     }
 
