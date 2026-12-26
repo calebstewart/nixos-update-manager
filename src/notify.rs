@@ -128,6 +128,15 @@ impl Gate {
     fn is_open(&self) -> bool {
         matches!(*self.lock(), GateState::Open)
     }
+
+    /// How many jobs are held back.
+    #[cfg(test)]
+    fn queued(&self) -> usize {
+        match &*self.lock() {
+            GateState::Waiting(jobs) => jobs.len(),
+            GateState::Open => 0,
+        }
+    }
 }
 
 /// Whether a notification server answers. `GetServerInformation` rather than
@@ -167,6 +176,11 @@ pub struct Notifier {
     /// Notifications asked for before a notification server is on the bus wait
     /// here; see [`Gate`].
     server: Gate,
+    /// How many times `progress` got as far as asking the server. Without a
+    /// bus a refused show and a skipped one both return `None`, so the tests
+    /// need this to tell them apart.
+    #[cfg(test)]
+    progress_shows: std::sync::atomic::AtomicUsize,
 }
 
 /// One live notification the daemon takes back down itself.
@@ -184,6 +198,11 @@ struct Held {
     handle: Option<NotificationHandle>,
     /// Bumped by every close. See [`Slot::show`].
     epoch: u64,
+    /// How many times `show` got past the epoch guard and asked the server.
+    /// Without a bus a refused show and a suppressed one both return `None`,
+    /// so the tests need this to tell them apart.
+    #[cfg(test)]
+    attempts: u32,
 }
 
 impl Slot {
@@ -212,6 +231,10 @@ impl Slot {
         let mut slot = self.lock();
         if epoch != slot.epoch {
             return None;
+        }
+        #[cfg(test)]
+        {
+            slot.attempts += 1;
         }
         let handle = match n.show() {
             Ok(handle) => handle,
@@ -339,13 +362,23 @@ impl ProgressNotification {
 
 impl Notifier {
     pub fn new(tx: Sender<Command>, icons: Arc<Icons>) -> Self {
+        Self::with_gate(
+            tx,
+            icons,
+            Gate::start(server_present, SERVER_POLL, SERVER_WAIT),
+        )
+    }
+
+    fn with_gate(tx: Sender<Command>, icons: Arc<Icons>, server: Gate) -> Self {
         Self {
             tx,
             icons,
             status: Slot::default(),
             pending: Slot::default(),
             failure: Slot::default(),
-            server: Gate::start(server_present, SERVER_POLL, SERVER_WAIT),
+            server,
+            #[cfg(test)]
+            progress_shows: Default::default(),
         }
     }
 
@@ -436,6 +469,9 @@ impl Notifier {
         // never kept in the notification centre once it is.
         n.timeout(Timeout::Never).hint(Hint::Transient(true));
         ProgressNotification::fill(&mut n, &self.icons, progress);
+        #[cfg(test)]
+        self.progress_shows
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         match n.show() {
             Ok(handle) => Some(ProgressNotification {
                 handle,
@@ -683,10 +719,117 @@ mod tests {
     }
 
     #[test]
-    fn a_show_whose_slot_was_closed_since_is_suppressed() {
+    fn a_show_whose_slot_was_closed_since_is_never_attempted() {
         let slot = Slot::default();
         let epoch = slot.epoch();
         slot.close();
         assert!(slot.show(epoch, &Notification::new()).is_none());
+        assert_eq!(slot.lock().attempts, 0);
+
+        // Control: the current epoch does reach the server, so the counter
+        // above is measuring the guard and not a dead path.
+        let _ = slot.show(slot.epoch(), &Notification::new());
+        assert_eq!(slot.lock().attempts, 1);
+    }
+
+    fn notifier(gate: Gate) -> Notifier {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        Notifier::with_gate(tx, Arc::new(Icons::load(None)), gate)
+    }
+
+    fn pending() -> PendingUpdate {
+        use nixos_update_manager::{Counts, Summary};
+        PendingUpdate {
+            summary: Summary {
+                total: Counts::default(),
+                system: Counts::default(),
+                home: Counts::default(),
+            },
+            system_path: None,
+            home_path: None,
+            main_rev: "deadbeef".into(),
+            lock_hash: String::new(),
+            packages: Vec::new(),
+            inputs: Vec::new(),
+            roots: Vec::new(),
+            plan: None,
+        }
+    }
+
+    #[test]
+    fn every_notification_is_held_back_until_a_server_is_there() {
+        let gate = Gate::start(|| false, POLL, FOREVER);
+        let notifier = notifier(gate.clone());
+        let mut expected = 0;
+        let mut queued = |what: &str| {
+            expected += 1;
+            assert_eq!(gate.queued(), expected, "{what} was not held back");
+        };
+
+        notifier.blocked("dirty");
+        queued("blocked");
+        notifier.info("a", "b");
+        queued("info");
+        notifier.error("a", "b");
+        queued("error");
+        notifier.status(Icon::Checking, "a", "b");
+        queued("status");
+        notifier.failure("a".into(), "b".into());
+        queued("failure");
+        notifier.updates_available(&pending());
+        queued("updates_available");
+
+        assert!(
+            notifier.progress(&Progress::default()).is_none(),
+            "progress cannot be held back, so it must decline"
+        );
+        assert_eq!(
+            notifier
+                .progress_shows
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "progress asked a server that is not there"
+        );
+        assert_eq!(gate.queued(), expected);
+    }
+
+    #[test]
+    fn progress_asks_the_server_once_the_gate_is_open() {
+        let gate = Gate::start(|| true, POLL, FOREVER);
+        wait_until(|| gate.is_open());
+        let notifier = notifier(gate);
+        let _ = notifier.progress(&Progress::default());
+        assert_eq!(
+            notifier
+                .progress_shows
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[test]
+    fn a_banner_whose_stage_ended_while_held_back_is_never_shown() {
+        let up = Arc::new(AtomicBool::new(false));
+        let gate = flag_gate(&up);
+        let notifier = notifier(gate.clone());
+        notifier.status(Icon::Checking, "Checking", "");
+        notifier.clear_status();
+        assert_eq!(gate.queued(), 1);
+
+        up.store(true, Ordering::SeqCst);
+        wait_until(|| gate.is_open());
+        assert_eq!(notifier.status.lock().attempts, 0);
+    }
+
+    #[test]
+    fn a_banner_still_current_when_the_server_appears_is_shown() {
+        let up = Arc::new(AtomicBool::new(false));
+        let gate = flag_gate(&up);
+        let notifier = notifier(gate.clone());
+        notifier.status(Icon::Checking, "Checking", "");
+
+        up.store(true, Ordering::SeqCst);
+        wait_until(|| gate.is_open());
+        assert_eq!(notifier.status.lock().attempts, 1);
     }
 }
