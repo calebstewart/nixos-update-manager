@@ -170,6 +170,11 @@ A check compares the `main` revision and the `flake.lock` contents against the
 pending update, so re-checking the same state is a no-op and a scheduled check
 only notifies when something genuinely changed.
 
+Each check makes one GitHub API request per direct `github:` input, and GitHub
+allows 60 an hour without a token. A scheduled check that hits the limit is
+retried quietly within the hour; put a token in nix's `access-tokens` setting
+to raise the limit (see the documentation site for an example).
+
 Applying the system half runs `nix-env --set` on the system profile followed
 by `switch-to-configuration` (`switch` or `boot`) through a small helper
 installed in `libexec`, under `run0`. Exit status 4 from

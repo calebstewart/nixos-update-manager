@@ -151,6 +151,9 @@ in
         tray. A check only evaluates -- it downloads and builds nothing
         unless {option}`autoBuild` is set -- and the daemon never starts one
         while a build or apply is running or the checkout has local changes.
+        Each check makes one GitHub API request per direct `github:` input;
+        without `access-tokens` in nix.conf GitHub allows 60 an hour, so keep
+        short intervals for flakes with few inputs or set a token.
       '';
     };
 
