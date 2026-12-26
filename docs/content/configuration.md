@@ -86,6 +86,45 @@ genuinely new.
 goes straight on to building it, and you get the notification with the update
 already built. Applying is never automatic, with or without this.
 
+### GitHub's API rate limit
+
+`nix flake update` asks GitHub's API for the latest revision of every direct
+`github:` input: one request per input per check, whatever `tarball-ttl` says.
+Inputs of inputs come from their own lock files and cost nothing, and neither
+does a `git+https://github.com/...` input.
+
+Without a token GitHub allows 60 requests an hour per IP address, shared with
+every `nix flake update` you run yourself and with anyone else behind the same
+address. A flake with a few dozen `github:` inputs on a short `checkInterval`
+can run out.
+
+A scheduled check that is refused is retried quietly, within the hour and no
+later than the next interval. The pending update and the tray state are kept.
+After three refusals in a row it is reported as an ordinary failure. A check
+from the tray always reports.
+
+The fix is a token in nix's `access-tokens` setting, which raises the limit to
+5000 requests an hour. The daemon runs nix as you, so either the system
+`nix.conf` or `~/.config/nix/nix.conf` works. A fine-grained token with no
+permissions is enough for public repositories. Keep the token out of the
+store: `!include` a secret file rather than putting it in `nix.settings`.
+`GITHUB_TOKEN` in the environment is not read by nix.
+
+```nix
+# NixOS
+nix.extraOptions = ''
+  !include /run/secrets/nix-access-tokens
+'';
+```
+
+```
+# /run/secrets/nix-access-tokens (from sops-nix, agenix, ...)
+access-tokens = github.com=github_pat_...
+```
+
+See [GitHub's documentation](https://docs.github.com/rest/overview/resources-in-the-rest-api#rate-limiting)
+for the limits themselves.
+
 ## Troubleshooting entries
 
 When a check, build or apply fails, the menu and the error notification grow
