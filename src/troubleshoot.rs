@@ -47,34 +47,40 @@ impl Operation {
 
     /// The closing section of the report: what the daemon was doing, and the
     /// guards that shape what a fix is allowed to look like.
-    fn guidance(self) -> &'static str {
+    fn guidance(self, main: &str) -> String {
         match self {
             Operation::Check => {
-                "The check runs entirely in the worktree above and builds nothing: it \
-                 resets the branch onto `main`, runs `nix flake update`, \
+                format!(
+                    "The check runs entirely in the worktree above and builds nothing: it \
+                 resets the branch onto `{main}`, runs `nix flake update`, \
                  evaluates the old and new `environment.systemPackages` and \
                  `home.packages`, and dry-runs a build of the two installables listed \
-                 above. Nothing was applied and `main` was not touched, so the failure \
+                 above. Nothing was applied and `{main}` was not touched, so the failure \
                  is either in the git bookkeeping or in evaluating one of those -- try \
                  `nix eval` or `nix build --dry-run` on the one that failed by hand \
                  from the worktree."
+                )
             }
             Operation::Build => {
-                "The build runs in the worktree above, against the updated lock file, \
+                format!(
+                    "The build runs in the worktree above, against the updated lock file, \
                  and writes its result to the two out-links under the cache directory. \
-                 Nothing was applied and `main` was not touched. The error above ends \
+                 Nothing was applied and `{main}` was not touched. The error above ends \
                  with the last lines nix printed; try building the installable that \
                  failed by hand from the worktree, which also shows the full build log."
+                )
             }
             Operation::Apply(_) => {
-                "The apply is idempotent by design: the OS half is skipped when the \
+                format!(
+                    "The apply is idempotent by design: the OS half is skipped when the \
                  system profile already points at the new generation, and the home \
                  half when the home-manager profile does, so retrying is safe and \
                  resumes rather than repeats. The OS half runs through `run0`, which \
                  escalates via polkit, and the lock bump is fast-forwarded into \
-                 `main` before home activation -- because activating home can restart \
+                 `{main}` before home activation -- because activating home can restart \
                  this very daemon. Work out which of those three steps the error \
                  above came from before changing anything."
+                )
             }
         }
     }
@@ -222,6 +228,7 @@ fn render(cfg: &Config, report: &ErrorReport) -> String {
     for (key, value) in [
         ("flake", flake.as_str()),
         ("worktree", worktree.as_str()),
+        ("main branch", cfg.main_branch.as_str()),
         ("branch", cfg.branch.as_str()),
         ("host", cfg.host.as_str()),
         ("user", cfg.user.as_str()),
@@ -242,7 +249,7 @@ fn render(cfg: &Config, report: &ErrorReport) -> String {
     out.push_str(&capture("git", &["-C", &flake, "log", "--oneline", "-5"]));
     out.push_str(&capture(
         "git",
-        &["-C", &flake, "rev-parse", "main", &cfg.branch],
+        &["-C", &flake, "rev-parse", &cfg.main_branch, &cfg.branch],
     ));
     out.push_str(&capture(
         "git",
@@ -255,7 +262,7 @@ fn render(cfg: &Config, report: &ErrorReport) -> String {
     out.push_str("```\n\n");
 
     out.push_str("## What to investigate\n\n");
-    out.push_str(report.operation.guidance());
+    out.push_str(&report.operation.guidance(&cfg.main_branch));
     out.push('\n');
     out
 }
@@ -354,6 +361,7 @@ mod tests {
             host: "host".to_string(),
             user: "u".to_string(),
             branch: "nixos-update".to_string(),
+            main_branch: "main".to_string(),
             cache_dir: PathBuf::from("/home/u/.cache/nixos-update-manager"),
             icon_dir: None,
             terminal: Some("alacritty".to_string()),
@@ -383,5 +391,20 @@ mod tests {
     fn report_opens_in_the_editor() {
         let argv = inner_argv(&cfg(), Action::Report, Path::new("/tmp/report.md"));
         assert_eq!(argv, vec!["nvim".to_string(), "/tmp/report.md".to_string()]);
+    }
+
+    /// The report is what someone debugs from; naming a branch that does not
+    /// exist on their checkout would send them looking for it.
+    #[test]
+    fn guidance_names_the_configured_main_branch() {
+        for op in [
+            Operation::Check,
+            Operation::Build,
+            Operation::Apply(ApplyMode::Full),
+        ] {
+            let text = op.guidance("trunk");
+            assert!(text.contains("`trunk`"), "{text}");
+            assert!(!text.contains("`main`"), "{text}");
+        }
     }
 }

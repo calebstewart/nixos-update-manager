@@ -142,7 +142,8 @@ services.nixos-update-manager = {
 |---|---|---|
 | `enable` | `false` | Run the daemon as a user service bound to `graphical-session.target`. |
 | `flakePath` | *required* | Git checkout of the flake to update and merge back into. |
-| `branch` | `"nixos-update"` | Branch the update is built on. Fast-forwarded into `main` after a successful apply. |
+| `branch` | `"nixos-update"` | Branch the update is built on. Fast-forwarded into `mainBranch` after a successful apply. |
+| `mainBranch` | `"main"` | The checkout's own branch: what checks build from and what a successful apply fast-forwards. Must differ from `branch`. |
 | `checkInterval` | `null` | Check on this interval without being asked (`"30m"`, `"6h"`, `"1h30m"`, `"1d"`). Null means only from the tray. |
 | `autoBuild` | `false` | Build as soon as a scheduled check finds an update. Applying is never automatic. |
 | `quietInputs` | `[ ]` | Inputs whose movement alone a scheduled check does not notify about. Still updated and built. |

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::Parser;
 
 #[derive(Parser, Debug)]
@@ -22,6 +22,11 @@ pub struct Args {
     /// Branch the update check builds on
     #[arg(long, default_value = "nixos-update")]
     branch: String,
+
+    /// The checkout's own branch: what a check builds from and what a
+    /// successful apply fast-forwards to the update
+    #[arg(long, env = "NIXOS_UPDATE_MAIN_BRANCH", default_value = "main")]
+    main_branch: String,
 
     /// Directory for the worktree, build out-links and persisted state
     #[arg(long)]
@@ -141,6 +146,8 @@ pub struct Config {
     pub host: String,
     pub user: String,
     pub branch: String,
+    /// The branch updates are checked against and merged into.
+    pub main_branch: String,
     pub cache_dir: PathBuf,
     pub icon_dir: Option<PathBuf>,
     /// None disables the troubleshooting entries: there is nothing to open
@@ -171,6 +178,17 @@ fn sibling_dialog() -> Option<PathBuf> {
 
 impl Args {
     pub fn resolve(self) -> Result<Config> {
+        if self.main_branch.is_empty() {
+            bail!("--main-branch must not be empty");
+        }
+        if self.main_branch == self.branch {
+            bail!(
+                "--main-branch and --branch are both '{}'; the update branch must be \
+                 a different branch from the one it is merged into",
+                self.branch
+            );
+        }
+
         let home = std::env::var("HOME").context("HOME is not set")?;
 
         let flake = self.flake;
@@ -206,6 +224,7 @@ impl Args {
             host,
             user,
             branch: self.branch,
+            main_branch: self.main_branch,
             cache_dir,
             icon_dir: self.icon_dir,
             terminal,
@@ -382,6 +401,44 @@ mod tests {
 
         let defaulted = Args::parse_from(["nixos-update-manager", "--flake", "/x"]);
         assert_eq!(defaulted.terminal_arg, vec!["-e".to_string()]);
+    }
+
+    /// The default is what every existing install already uses, and the flag
+    /// has to reach the field.
+    #[test]
+    fn main_branch_defaults_to_main() {
+        let args = Args::parse_from(["nixos-update-manager", "--flake", "/x"]);
+        assert_eq!(args.main_branch, "main");
+        let args = Args::parse_from([
+            "nixos-update-manager",
+            "--flake",
+            "/x",
+            "--main-branch",
+            "trunk",
+        ]);
+        assert_eq!(args.main_branch, "trunk");
+    }
+
+    /// With both names equal the worktree would `worktree add -B` and later
+    /// `reset --hard` the user's own branch: the one misconfiguration that
+    /// destroys work, so it is refused before anything touches git.
+    #[test]
+    fn the_main_branch_and_the_update_branch_must_differ() {
+        let args = Args::parse_from([
+            "nixos-update-manager",
+            "--flake",
+            "/x",
+            "--host",
+            "h",
+            "--user",
+            "u",
+            "--cache-dir",
+            "/tmp/x",
+            "--main-branch",
+            "nixos-update",
+        ]);
+        let err = args.resolve().unwrap_err();
+        assert!(format!("{err:#}").contains("--main-branch"), "{err:#}");
     }
 
     /// There is no sensible default for the checkout, so the daemon refuses

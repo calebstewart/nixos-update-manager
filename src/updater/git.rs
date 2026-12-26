@@ -60,8 +60,9 @@ pub fn current_branch(repo: &Path) -> Result<Option<String>> {
     }
 }
 
-/// Create or refresh the update worktree with `branch` reset onto main.
-pub fn ensure_worktree(flake: &Path, worktree: &Path, branch: &str) -> Result<()> {
+/// Create or refresh the update worktree with `branch` reset onto `main`, the
+/// configured main branch.
+pub fn ensure_worktree(flake: &Path, worktree: &Path, branch: &str, main: &str) -> Result<()> {
     git(flake, &["worktree", "prune"])?;
 
     let wt = worktree
@@ -69,27 +70,27 @@ pub fn ensure_worktree(flake: &Path, worktree: &Path, branch: &str) -> Result<()
         .ok_or_else(|| anyhow!("worktree path is not valid UTF-8"))?;
 
     if !worktree.join(".git").exists() {
-        git(flake, &["worktree", "add", "-B", branch, wt, "main"])?;
+        git(flake, &["worktree", "add", "-B", branch, wt, main])?;
         return Ok(());
     }
 
-    if let Err(err) = refresh_worktree(worktree, branch) {
+    if let Err(err) = refresh_worktree(worktree, branch, main) {
         // A broken worktree is disposable: recreate it once from scratch.
         log::warn!("worktree refresh failed, recreating: {err:#}");
         let _ = git(flake, &["worktree", "remove", "--force", wt]);
         let _ = git(flake, &["worktree", "prune"]);
-        git(flake, &["worktree", "add", "-B", branch, wt, "main"])?;
+        git(flake, &["worktree", "add", "-B", branch, wt, main])?;
     }
     Ok(())
 }
 
-/// Put an existing worktree back at main: `branch` reset onto it, nothing
+/// Put an existing worktree back at `main`, the main branch: `branch` reset onto it, nothing
 /// tracked modified, nothing untracked left. `--force` because the previous
 /// check's lock bump is still on disk, and once main's own lock has moved a
 /// plain checkout refuses to overwrite it.
-fn refresh_worktree(worktree: &Path, branch: &str) -> Result<()> {
-    git(worktree, &["checkout", "--force", "-B", branch, "main"])?;
-    git(worktree, &["reset", "--hard", "main"])?;
+fn refresh_worktree(worktree: &Path, branch: &str, main: &str) -> Result<()> {
+    git(worktree, &["checkout", "--force", "-B", branch, main])?;
+    git(worktree, &["reset", "--hard", main])?;
     git(worktree, &["clean", "-fdx"])?;
     Ok(())
 }
@@ -122,14 +123,15 @@ pub fn commit_lock(worktree: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Fast-forward `main` in the user's checkout to the update branch. Only ever
-/// fast-forwards; any failure leaves the checkout untouched.
-pub fn merge_back(flake: &Path, branch: &str) -> Result<()> {
-    if current_branch(flake)?.as_deref() == Some("main") {
+/// Fast-forward `main`, the configured main branch, in the user's checkout to
+/// the update branch. Only ever fast-forwards; any failure leaves the checkout
+/// untouched.
+pub fn merge_back(flake: &Path, branch: &str, main: &str) -> Result<()> {
+    if current_branch(flake)?.as_deref() == Some(main) {
         git(flake, &["merge", "--ff-only", branch])?;
     } else {
         // Not on main: fast-forward the ref without touching the working tree.
-        let refspec = format!("{branch}:main");
+        let refspec = format!("{branch}:{main}");
         git(flake, &["fetch", ".", &refspec])?;
     }
     Ok(())
@@ -192,11 +194,16 @@ pub(crate) mod tests {
 
     /// A scratch repository with `flake.lock` committed on `main`.
     pub(crate) fn scratch_repo(name: &str) -> std::path::PathBuf {
+        scratch_repo_on(name, "main")
+    }
+
+    /// The same, on a main branch of another name.
+    pub(crate) fn scratch_repo_on(name: &str, main: &str) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!("nixos-update-manager-git-test-{name}"));
         let _ = std::fs::remove_dir_all(&root);
         let repo = root.join("flake");
         std::fs::create_dir_all(&repo).unwrap();
-        git(&repo, &["init", "-q", "-b", "main"]).unwrap();
+        git(&repo, &["init", "-q", "-b", main]).unwrap();
         std::fs::write(repo.join("flake.lock"), "v1\n").unwrap();
         commit_all(&repo, "init");
         repo
@@ -242,12 +249,12 @@ pub(crate) mod tests {
     fn a_checked_lock_does_not_block_a_refresh_after_main_moved() {
         let repo = scratch_repo("moved");
         let wt = repo.parent().unwrap().join("worktree");
-        ensure_worktree(&repo, &wt, "nixos-update").unwrap();
+        ensure_worktree(&repo, &wt, "nixos-update", "main").unwrap();
         std::fs::write(wt.join("flake.lock"), "checked\n").unwrap();
         std::fs::write(repo.join("flake.lock"), "v2\n").unwrap();
         commit_all(&repo, "bump by hand");
 
-        refresh_worktree(&wt, "nixos-update").unwrap();
+        refresh_worktree(&wt, "nixos-update", "main").unwrap();
         assert_at_main(&repo, &wt);
     }
 
@@ -255,7 +262,7 @@ pub(crate) mod tests {
     fn ensure_worktree_refreshes_in_place_after_main_moved() {
         let repo = scratch_repo("in-place");
         let wt = repo.parent().unwrap().join("worktree");
-        ensure_worktree(&repo, &wt, "nixos-update").unwrap();
+        ensure_worktree(&repo, &wt, "nixos-update", "main").unwrap();
         std::fs::write(wt.join("flake.lock"), "checked\n").unwrap();
         std::fs::write(repo.join("flake.lock"), "v2\n").unwrap();
         commit_all(&repo, "bump by hand");
@@ -265,7 +272,7 @@ pub(crate) mod tests {
         let marker = Path::new(admin.trim()).join("refreshed-in-place");
         std::fs::write(&marker, "").unwrap();
 
-        ensure_worktree(&repo, &wt, "nixos-update").unwrap();
+        ensure_worktree(&repo, &wt, "nixos-update", "main").unwrap();
         assert_at_main(&repo, &wt);
         assert!(marker.exists(), "the worktree was recreated, not refreshed");
     }
@@ -274,7 +281,7 @@ pub(crate) mod tests {
     fn a_refresh_drops_a_stale_branch_commit_and_stray_files() {
         let repo = scratch_repo("stale");
         let wt = repo.parent().unwrap().join("worktree");
-        ensure_worktree(&repo, &wt, "nixos-update").unwrap();
+        ensure_worktree(&repo, &wt, "nixos-update", "main").unwrap();
         std::fs::write(wt.join("flake.lock"), "committed but never merged\n").unwrap();
         commit_all(&wt, "flake: update inputs");
         std::fs::write(wt.join("flake.lock"), "checked again\n").unwrap();
@@ -283,11 +290,87 @@ pub(crate) mod tests {
         std::fs::write(repo.join("stray.nix"), "tracked on main now\n").unwrap();
         commit_all(&repo, "bump by hand");
 
-        refresh_worktree(&wt, "nixos-update").unwrap();
+        refresh_worktree(&wt, "nixos-update", "main").unwrap();
         assert_at_main(&repo, &wt);
         std::fs::write(wt.join("leftover"), "").unwrap();
-        refresh_worktree(&wt, "nixos-update").unwrap();
+        refresh_worktree(&wt, "nixos-update", "main").unwrap();
         assert!(!wt.join("leftover").exists());
+    }
+
+    /// Configure identity in `repo` so commits made in its worktrees work.
+    fn configure_identity(repo: &Path) {
+        for (k, v) in [
+            ("user.name", "test"),
+            ("user.email", "test@example.invalid"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(repo, &["config", k, v]).unwrap();
+        }
+    }
+
+    /// Guards the bug: with no `main` branch the worktree used to fail with
+    /// "invalid reference: main", so no check could ever run.
+    #[test]
+    fn the_worktree_follows_a_main_branch_that_is_not_main() {
+        let repo = scratch_repo_on("trunk-wt", "trunk");
+        let wt = repo.parent().unwrap().join("worktree");
+        ensure_worktree(&repo, &wt, "nixos-update", "trunk").unwrap();
+        assert_eq!(
+            rev_parse(&wt, "HEAD").unwrap(),
+            rev_parse(&repo, "trunk").unwrap()
+        );
+        assert_eq!(
+            current_branch(&wt).unwrap().as_deref(),
+            Some("nixos-update")
+        );
+        assert!(rev_parse(&repo, "main").is_err());
+
+        std::fs::write(repo.join("flake.lock"), "v2\n").unwrap();
+        commit_all(&repo, "bump by hand");
+        refresh_worktree(&wt, "nixos-update", "trunk").unwrap();
+        assert_eq!(
+            rev_parse(&wt, "HEAD").unwrap(),
+            rev_parse(&repo, "trunk").unwrap()
+        );
+    }
+
+    /// The `merge --ff-only` path: the main branch is checked out.
+    #[test]
+    fn merge_back_fast_forwards_a_checked_out_main_branch_of_any_name() {
+        let repo = scratch_repo_on("trunk-merge", "trunk");
+        configure_identity(&repo);
+        let wt = repo.parent().unwrap().join("worktree");
+        ensure_worktree(&repo, &wt, "nixos-update", "trunk").unwrap();
+        std::fs::write(wt.join("flake.lock"), "checked\n").unwrap();
+        commit_lock(&wt).unwrap();
+
+        merge_back(&repo, "nixos-update", "trunk").unwrap();
+        assert_eq!(
+            rev_parse(&repo, "trunk").unwrap(),
+            rev_parse(&repo, "nixos-update").unwrap()
+        );
+    }
+
+    /// The `fetch . branch:main` path, with a decoy `main`: a refspec that
+    /// still said `main` would move the decoy and leave `trunk` behind.
+    #[test]
+    fn merge_back_moves_the_main_branch_ref_when_another_branch_is_checked_out() {
+        let repo = scratch_repo_on("trunk-fetch", "trunk");
+        configure_identity(&repo);
+        git(&repo, &["branch", "main"]).unwrap();
+        let decoy = rev_parse(&repo, "main").unwrap();
+        let wt = repo.parent().unwrap().join("worktree");
+        ensure_worktree(&repo, &wt, "nixos-update", "trunk").unwrap();
+        std::fs::write(wt.join("flake.lock"), "checked\n").unwrap();
+        commit_lock(&wt).unwrap();
+        git(&repo, &["checkout", "-q", "-b", "side"]).unwrap();
+
+        merge_back(&repo, "nixos-update", "trunk").unwrap();
+        assert_eq!(
+            rev_parse(&repo, "trunk").unwrap(),
+            rev_parse(&repo, "nixos-update").unwrap()
+        );
+        assert_eq!(rev_parse(&repo, "main").unwrap(), decoy);
     }
 
     #[test]
@@ -326,7 +409,7 @@ pub(crate) mod tests {
     fn blob_at_matches_hash_object_once_committed() {
         let repo = scratch_repo("blob-at");
         let wt = repo.parent().unwrap().join("worktree");
-        ensure_worktree(&repo, &wt, "nixos-update").unwrap();
+        ensure_worktree(&repo, &wt, "nixos-update", "main").unwrap();
         std::fs::write(wt.join("flake.lock"), "checked\n").unwrap();
         let h = hash_object(&wt, "flake.lock").unwrap();
         commit_all(&wt, "flake: update inputs");
@@ -339,10 +422,10 @@ pub(crate) mod tests {
     fn a_refresh_leaves_the_branch_on_main_s_lock() {
         let repo = scratch_repo("reset");
         let wt = repo.parent().unwrap().join("worktree");
-        ensure_worktree(&repo, &wt, "nixos-update").unwrap();
+        ensure_worktree(&repo, &wt, "nixos-update", "main").unwrap();
         std::fs::write(wt.join("flake.lock"), "checked\n").unwrap();
         let h = hash_object(&wt, "flake.lock").unwrap();
-        ensure_worktree(&repo, &wt, "nixos-update").unwrap();
+        ensure_worktree(&repo, &wt, "nixos-update", "main").unwrap();
         assert_ne!(hash_object(&wt, "flake.lock").unwrap(), h);
         assert!(!lock_changed(&wt).unwrap());
         assert_eq!(

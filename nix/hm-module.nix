@@ -85,12 +85,24 @@ in
       '';
     };
 
+    mainBranch = lib.mkOption {
+      type = lib.types.str;
+      default = "main";
+      example = "master";
+      description = ''
+        The checkout's own branch: what a check builds from, and what a
+        successful apply fast-forwards to the update. It must differ from
+        {option}`branch`.
+      '';
+    };
+
     branch = lib.mkOption {
       type = lib.types.str;
       default = "nixos-update";
       description = ''
         Branch the update check builds on, in a worktree of its own. A
-        successful apply fast-forwards `main` to it.
+        successful apply fast-forwards
+        {option}`mainBranch` to it.
       '';
     };
 
@@ -191,6 +203,10 @@ in
         assertion = cfg.flakePath != "";
         message = "services.nixos-update-manager.flakePath must name the flake checkout to update.";
       }
+      {
+        assertion = cfg.mainBranch != cfg.branch;
+        message = "services.nixos-update-manager.mainBranch and branch must be different branches.";
+      }
     ];
 
     home.packages = [ cfg.package ];
@@ -213,6 +229,8 @@ in
             cfg.flakePath
             "--branch"
             cfg.branch
+            "--main-branch"
+            cfg.mainBranch
             "--icon-dir"
             "${cfg.iconPackage}/share/icons"
           ]
