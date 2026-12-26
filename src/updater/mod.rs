@@ -51,6 +51,10 @@ pub(super) fn strip_ansi(line: &str) -> String {
     out
 }
 
+// Both outcome enums carry a whole `PendingUpdate` in one variant and next to
+// nothing in the others. Each is built once per operation and matched straight
+// away, so the size difference costs nothing worth boxing for.
+#[allow(clippy::large_enum_variant)]
 enum CheckOutcome {
     UpToDate,
     /// The lock moved, but to exactly where the pending update already is.
@@ -59,6 +63,7 @@ enum CheckOutcome {
     Updates(PendingUpdate),
 }
 
+#[allow(clippy::large_enum_variant)]
 enum BuildOutcome {
     Built(PendingUpdate),
     Cancelled(CancelReason),
