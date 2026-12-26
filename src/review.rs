@@ -146,11 +146,7 @@ impl Reviewer {
 
 /// Read the dialog's answer: the last non-empty line, as JSON.
 fn parse_choice(answer: &str) -> Option<ReviewChoice> {
-    let line = answer
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .last()?;
+    let line = answer.lines().map(str::trim).rfind(|l| !l.is_empty())?;
     serde_json::from_str(line).ok()
 }
 
