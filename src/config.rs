@@ -97,7 +97,10 @@ pub fn parse_span(text: &str) -> Result<Duration, String> {
                 ))
             }
         };
-        total += Duration::from_secs(value * unit);
+        total = value
+            .checked_mul(unit)
+            .and_then(|secs| total.checked_add(Duration::from_secs(secs)))
+            .ok_or_else(|| format!("{text:?} is too long a time span"))?;
         any = true;
     }
     if !number.is_empty() {
@@ -220,6 +223,11 @@ mod span_tests {
         assert!(parse_span("h").is_err());
         assert!(parse_span("6 hours").is_err());
         assert!(parse_span("1w").unwrap_err().contains("unknown unit"));
+        // Overflow is a rejected flag, not a panic.
+        assert!(parse_span("99999999999999999999d").is_err());
+        assert!(parse_span("999999999999999999d")
+            .unwrap_err()
+            .contains("too long"));
     }
 }
 

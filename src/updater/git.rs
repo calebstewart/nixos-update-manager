@@ -84,14 +84,25 @@ pub fn ensure_worktree(flake: &Path, worktree: &Path, branch: &str) -> Result<()
 }
 
 /// Has flake.lock changed in the worktree relative to HEAD?
+///
+/// `git diff --quiet` exits 1 for "differs" and something else (128, usually)
+/// when git itself failed, so only 0 and 1 are answers.
 pub fn lock_changed(worktree: &Path) -> Result<bool> {
-    let status = Command::new("git")
+    let output = Command::new("git")
         .arg("-C")
         .arg(worktree)
         .args(["diff", "--quiet", "--", "flake.lock"])
-        .status()
+        .output()
         .context("failed to run git diff")?;
-    Ok(!status.success())
+    match output.status.code() {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => bail!(
+            "git diff --quiet -- flake.lock failed in {}:\n{}",
+            worktree.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+    }
 }
 
 pub fn commit_lock(worktree: &Path) -> Result<()> {

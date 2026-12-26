@@ -245,8 +245,10 @@ impl Schedule {
 
     /// Start the interval over, from now. Called after every check, whoever
     /// asked for it, so a manual check pushes the next scheduled one out.
+    /// An interval too long to represent as an `Instant` never comes due,
+    /// rather than panicking the way `now + interval` would.
     fn arm_check(&mut self, now: Instant) {
-        self.next_check = self.interval.map(|interval| now + interval);
+        self.next_check = self.interval.and_then(|interval| now.checked_add(interval));
     }
 
     fn check_due(&self, now: Instant) -> bool {
@@ -1301,6 +1303,14 @@ mod tests {
         let now = Instant::now();
         let schedule = Schedule::new(None, now);
         assert!(!schedule.check_due(now + Duration::from_secs(86_400 * 365)));
+        assert_eq!(schedule.wakeup(now), Schedule::IDLE);
+    }
+
+    #[test]
+    fn an_unrepresentable_interval_never_comes_due() {
+        let now = Instant::now();
+        let schedule = Schedule::new(Some(Duration::from_secs(u64::MAX)), now);
+        assert!(!schedule.check_due(now));
         assert_eq!(schedule.wakeup(now), Schedule::IDLE);
     }
 
