@@ -69,6 +69,29 @@ pub struct Args {
     /// never automatic.
     #[arg(long, env = "NIXOS_UPDATE_AUTO_BUILD")]
     auto_build: bool,
+
+    /// Flake input whose movement alone is not worth a notification,
+    /// repeatable: one you develop yourself and commit to all day. It is
+    /// still updated, checked and (with --auto-build) built, and the tray
+    /// still shows the update; a scheduled check just stays silent when
+    /// nothing else moved. Covers the input's own inputs too ("NAME/...").
+    /// A check from the tray always reports.
+    #[arg(
+        long = "quiet-input",
+        value_name = "NAME",
+        env = "NIXOS_UPDATE_QUIET_INPUTS",
+        value_delimiter = ','
+    )]
+    quiet_input: Vec<String>,
+}
+
+/// The quiet-input names as given, cleaned: surrounding whitespace and a
+/// trailing `/` dropped, empties (`--quiet-input ""`, a stray comma) removed.
+pub fn quiet_inputs(raw: Vec<String>) -> Vec<String> {
+    raw.into_iter()
+        .map(|name| name.trim().trim_end_matches('/').to_string())
+        .filter(|name| !name.is_empty())
+        .collect()
 }
 
 /// "6h", "30m", "90s", "1h30m", "2d": a run of `<number><unit>` pairs. Rejects
@@ -131,6 +154,8 @@ pub struct Config {
     /// None means checks happen only when asked from the tray.
     pub check_interval: Option<Duration>,
     pub auto_build: bool,
+    /// Inputs whose movement alone a scheduled check does not announce.
+    pub quiet_inputs: Vec<String>,
 }
 
 /// Find the review dialog next to our own executable.
@@ -196,6 +221,7 @@ impl Args {
             review_dialog: self.review_dialog.or_else(sibling_dialog),
             check_interval: self.check_interval,
             auto_build: self.auto_build,
+            quiet_inputs: quiet_inputs(self.quiet_input),
         })
     }
 }
@@ -316,6 +342,28 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quiet_inputs_are_repeatable_and_comma_separated() {
+        let args = Args::parse_from([
+            "nixos-update-manager",
+            "--flake",
+            "/x",
+            "--quiet-input",
+            "a",
+            "--quiet-input",
+            "b,c",
+        ]);
+        assert_eq!(args.quiet_input, ["a", "b", "c"]);
+        let none = Args::parse_from(["nixos-update-manager", "--flake", "/x"]);
+        assert!(none.quiet_input.is_empty());
+    }
+
+    #[test]
+    fn quiet_input_names_are_cleaned() {
+        let raw = vec![" a ".into(), "b/".into(), "".into()];
+        assert_eq!(quiet_inputs(raw), ["a", "b"]);
+    }
 
     /// `-e` is a *value*, not a flag of ours. Without `allow_hyphen_values`
     /// clap rejects the very default it is given, and the daemon exits 2 in a

@@ -32,6 +32,16 @@ warning: updating lock file \"/w/flake.lock\":
     'github:NixOS/nixpkgs/801bef6abd86b91e51083066b83fb354a11fc640' (2026-08-20)
   \u{2192} 'github:NixOS/nixpkgs/56c02bcb2a1e1de4dcd0d1d0f7ab0b0e0c9d3f11' (2026-09-04)
 ";
+/// A dev input and one of its own inputs, the way nix prints them when the
+/// input's lock moved too.
+const DEV_ENTRIES: &str = "\
+\u{2022} Updated input 'my-dev':
+    'git+file:///home/u/src/my-dev?rev=1111111111111111111111111111111111111111' (2026-12-01)
+  \u{2192} 'git+file:///home/u/src/my-dev?rev=2222222222222222222222222222222222222222' (2026-12-02)
+\u{2022} Updated input 'my-dev/nixpkgs':
+    'github:NixOS/nixpkgs/801bef6abd86b91e51083066b83fb354a11fc640' (2026-08-20)
+  \u{2192} 'github:NixOS/nixpkgs/56c02bcb2a1e1de4dcd0d1d0f7ab0b0e0c9d3f11' (2026-09-04)
+";
 const DRY_RUN_LOG: &str = "\
 these 2 paths will be fetched (1.0 MiB download, 2.0 MiB unpacked):
   /nix/store/aaa-firefox-155.0
@@ -553,6 +563,199 @@ fn a_scheduled_check_under_auto_build_announces_only_the_built_update() {
         ]
     );
     assert!(pending_of(&worker).built());
+}
+
+// Quiet inputs (#9).
+
+fn dev_only_log() -> String {
+    format!("warning: updating lock file \"/w/flake.lock\":\n{DEV_ENTRIES}")
+}
+
+fn mixed_log() -> String {
+    format!("{FLAKE_UPDATE_LOG}{DEV_ENTRIES}")
+}
+
+/// What a scheduled check that says nothing logs.
+fn silent_check() -> Vec<Seen> {
+    vec![
+        Seen::State("Checking"),
+        Seen::ClearStatus,
+        Seen::ClearFailure,
+        Seen::HasError(false),
+        Seen::State("UpdatesAvailable"),
+    ]
+}
+
+/// What a scheduled check that announces its update logs.
+fn announcing_check() -> Vec<Seen> {
+    vec![
+        Seen::State("Checking"),
+        Seen::ClearStatus,
+        Seen::ClearFailure,
+        Seen::HasError(false),
+        Seen::UpdatesAvailable { built: false },
+        Seen::State("UpdatesAvailable"),
+    ]
+}
+
+/// A worker whose only quiet input is `my-dev`, on the stand-ins, with the
+/// update's lock and the given `nix flake update` output.
+fn quiet_worker(name: &str, update_log: &str) -> (Worker, Log, StandIns) {
+    let (mut worker, log, _repo) = fake_worker(name);
+    worker.cfg.quiet_inputs = vec!["my-dev".into()];
+    let s = StandIns::new(&worker);
+    s.knob("update.lock", UPDATED_LOCK);
+    s.knob("flake-update.log", update_log);
+    (worker, log, s)
+}
+
+#[test]
+fn a_scheduled_check_that_moves_only_quiet_inputs_is_silent() {
+    let (mut worker, log, _s) = quiet_worker("e2e-quiet-silent", &dev_only_log());
+
+    worker.check(Trigger::Scheduled);
+
+    assert_eq!(take(&log), silent_check());
+    let pending = pending_of(&worker);
+    assert!(!pending.built());
+    let names: Vec<_> = pending.inputs.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["my-dev", "my-dev/nixpkgs"]);
+    // Still a pending update: persisted, and on the status surface.
+    assert_eq!(state::load_pending(&worker.cfg.state_file()), Some(pending));
+}
+
+#[test]
+fn a_manual_check_that_moves_only_quiet_inputs_still_reports() {
+    let (mut worker, log, _s) = quiet_worker("e2e-quiet-manual", &dev_only_log());
+
+    worker.check(Trigger::Manual);
+
+    assert_eq!(
+        take(&log),
+        vec![
+            Seen::State("Checking"),
+            Seen::Status("Checking for updates".into()),
+            Seen::ClearStatus,
+            Seen::ClearFailure,
+            Seen::HasError(false),
+            Seen::UpdatesAvailable { built: false },
+            Seen::State("UpdatesAvailable"),
+        ]
+    );
+}
+
+#[test]
+fn a_scheduled_check_that_moves_quiet_and_other_inputs_notifies() {
+    let (mut worker, log, _s) = quiet_worker("e2e-quiet-mixed", &mixed_log());
+
+    worker.check(Trigger::Scheduled);
+
+    assert_eq!(take(&log), announcing_check());
+}
+
+#[test]
+fn a_scheduled_check_whose_inputs_did_not_parse_notifies() {
+    let (mut worker, log, _s) = quiet_worker(
+        "e2e-quiet-unparsed",
+        "warning: something nix now prints differently\n",
+    );
+
+    worker.check(Trigger::Scheduled);
+
+    assert_eq!(take(&log), announcing_check());
+    assert!(pending_of(&worker).inputs.is_empty());
+}
+
+#[test]
+fn without_quiet_inputs_a_dev_only_scheduled_check_notifies() {
+    let (mut worker, log, _s) = quiet_worker("e2e-quiet-none-configured", &dev_only_log());
+    worker.cfg.quiet_inputs = Vec::new();
+
+    worker.check(Trigger::Scheduled);
+
+    assert_eq!(take(&log), announcing_check());
+}
+
+/// The unattended build of a quiet update is as silent as its check; only
+/// the tray shows it.
+#[test]
+fn a_quiet_update_under_auto_build_is_built_without_announcing() {
+    let (mut worker, log, _s) = quiet_worker("e2e-quiet-auto-build", &dev_only_log());
+    worker.cfg.auto_build = true;
+
+    worker.check(Trigger::Scheduled);
+
+    assert_eq!(
+        quiet(take(&log)),
+        vec![
+            Seen::State("Checking"),
+            Seen::ClearStatus,
+            Seen::ClearFailure,
+            Seen::HasError(false),
+            Seen::State("UpdatesAvailable"),
+            Seen::ClearPending,
+            Seen::State("Building"),
+            Seen::ClearFailure,
+            Seen::HasError(false),
+            Seen::State("UpdatesAvailable"),
+        ]
+    );
+    assert!(pending_of(&worker).built());
+}
+
+/// Moving a quiet input on top of an update the user was already told about
+/// is not news -- but the announced input moving again is.
+#[test]
+fn quiet_movement_on_top_of_a_pending_update_is_silent_until_it_moves() {
+    let (mut worker, log, s) = quiet_worker("e2e-quiet-on-top", FLAKE_UPDATE_LOG);
+
+    worker.check(Trigger::Scheduled);
+    assert_eq!(take(&log), announcing_check());
+    let first = pending_of(&worker);
+
+    s.knob("update.lock", "updated-again\n");
+    s.knob("flake-update.log", &mixed_log());
+    worker.check(Trigger::Scheduled);
+    assert_eq!(take(&log), silent_check());
+    assert_ne!(pending_of(&worker).lock_hash, first.lock_hash);
+
+    s.knob("update.lock", "updated-thrice\n");
+    s.knob(
+        "flake-update.log",
+        &format!(
+            "{}{DEV_ENTRIES}",
+            FLAKE_UPDATE_LOG.replace("56c02bcb2a1e1de4dcd0d1d0f7ab0b0e0c9d3f11", "aaaaaaa")
+        ),
+    );
+    worker.check(Trigger::Scheduled);
+    assert_eq!(take(&log), announcing_check());
+}
+
+/// A built update's "Apply now" would do nothing once a quiet update
+/// supersedes it, so it is withdrawn.
+#[test]
+fn a_quiet_update_superseding_a_built_one_withdraws_its_offer() {
+    let (mut worker, log, s) = built("e2e-quiet-supersedes-built");
+    worker.cfg.quiet_inputs = vec!["my-dev".into()];
+    s.knob("update.lock", "updated-again\n");
+    s.knob("flake-update.log", &mixed_log());
+
+    worker.check(Trigger::Scheduled);
+
+    assert_eq!(
+        take(&log),
+        vec![
+            Seen::State("Checking"),
+            Seen::ClearStatus,
+            Seen::ClearFailure,
+            Seen::HasError(false),
+            Seen::ClearPending,
+            Seen::State("UpdatesAvailable"),
+        ]
+    );
+    assert!(!pending_of(&worker).built());
+    assert!(!worker.cfg.result_system().exists());
+    assert!(!worker.cfg.result_home().exists());
 }
 
 // Blocked.

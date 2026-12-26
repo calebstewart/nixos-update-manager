@@ -363,6 +363,7 @@ mod tests {
             review_dialog: None,
             check_interval: None,
             auto_build: false,
+            quiet_inputs: Vec::new(),
         }
     }
 

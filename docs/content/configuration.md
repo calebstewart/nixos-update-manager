@@ -15,6 +15,7 @@ services.nixos-update-manager = {
 
   checkInterval = "6h";
   autoBuild = true;
+  quietInputs = [ "my-dotfiles" ];
 
   terminal = pkgs.alacritty;
   terminalArgs = [ "-e" ];
@@ -37,6 +38,7 @@ services.nixos-update-manager = {
 | `branch` | string | `"nixos-update"` | Branch the update is built on, in a worktree of its own. Fast-forwarded into `main` after a successful apply. |
 | `checkInterval` | null or span | `null` | Check on this interval unasked (`"30m"`, `"6h"`, `"1h30m"`, `"1d"`). Null means only from the tray. |
 | `autoBuild` | bool | `false` | Build as soon as a scheduled check finds an update. Applying is never automatic. |
+| `quietInputs` | list of string | `[ ]` | Inputs whose movement alone a scheduled check does not notify about. Still updated and built. |
 | `terminal` | null or package | `null` | Terminal the troubleshooting entries open in. Null falls back to `$TERMINAL`; with neither, those entries are not offered. |
 | `terminalArgs` | list of string | `[ "-e" ]` | Arguments that make `terminal` run a command. `[ ]` for a terminal that takes it positionally. |
 | `editor` | null or string | `null` | Editor for the failure report, resolved from `PATH`. Null falls back to `$EDITOR`, then `nvim`. |
@@ -85,6 +87,24 @@ genuinely new.
 `autoBuild` extends that to the build: a scheduled check that finds an update
 goes straight on to building it, and you get the notification with the update
 already built. Applying is never automatic, with or without this.
+
+### Quiet inputs
+
+An input you develop yourself can move many times a day. Name it, and a
+scheduled check stops announcing it:
+
+```nix
+quietInputs = [ "my-dotfiles" ];
+```
+
+Quiet inputs are still updated, checked and (with `autoBuild`) built, and the
+tray still shows the update. A scheduled check stays silent when nothing but
+quiet inputs moved since the update it last told you about. So a pending
+nixpkgs update is not announced again on every commit to a quiet input, but
+nixpkgs moving again is. A name covers that input's own inputs
+(`my-dotfiles/nixpkgs`) but not other names that merely start the same. A check
+from the tray always reports, and if the daemon cannot read nix's list of moved
+inputs it notifies as usual.
 
 ### GitHub's API rate limit
 
@@ -204,7 +224,7 @@ would set.
 nixos-update-manager --flake PATH [--branch NAME] [--host NAME] [--user NAME]
     [--cache-dir DIR] [--icon-dir DIR] [--terminal CMD] [--terminal-arg ARG]...
     [--editor CMD] [--claude PATH] [--review-dialog PATH]
-    [--check-interval SPAN] [--auto-build]
+    [--check-interval SPAN] [--auto-build] [--quiet-input NAME]...
 ```
 
 | Flag | Environment | Default |
@@ -222,6 +242,7 @@ nixos-update-manager --flake PATH [--branch NAME] [--host NAME] [--user NAME]
 | `--review-dialog PATH` | `NIXOS_UPDATE_REVIEW_DIALOG` | `nixos-update-review` beside the daemon |
 | `--check-interval SPAN` | `NIXOS_UPDATE_CHECK_INTERVAL` | off |
 | `--auto-build` | `NIXOS_UPDATE_AUTO_BUILD` | off |
+| `--quiet-input NAME` | `NIXOS_UPDATE_QUIET_INPUTS` (comma-separated) | none; repeatable |
 
 `--host` and `--user` name the flake attributes to build:
 `nixosConfigurations.<host>` and `homeConfigurations."<user>@<host>"`. Override
