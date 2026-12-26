@@ -4,6 +4,8 @@ mod icons;
 mod notify;
 mod review;
 mod state;
+#[cfg(test)]
+mod test_support;
 mod tray;
 mod troubleshoot;
 mod updater;
