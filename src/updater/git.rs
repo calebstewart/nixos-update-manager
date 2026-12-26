@@ -187,11 +187,11 @@ pub fn blocked_reason(porcelain: &str, flake: &Path) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A scratch repository with `flake.lock` committed on `main`.
-    fn scratch_repo(name: &str) -> std::path::PathBuf {
+    pub(crate) fn scratch_repo(name: &str) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!("nixos-update-manager-git-test-{name}"));
         let _ = std::fs::remove_dir_all(&root);
         let repo = root.join("flake");
@@ -202,7 +202,7 @@ mod tests {
         repo
     }
 
-    fn commit_all(dir: &Path, message: &str) {
+    pub(crate) fn commit_all(dir: &Path, message: &str) {
         git(dir, &["add", "-A"]).unwrap();
         git(
             dir,

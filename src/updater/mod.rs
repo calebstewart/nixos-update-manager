@@ -725,14 +725,7 @@ impl Worker {
     /// resetting the worktree onto `main`, so a check that failed after that left
     /// a pending update -- built or not -- with nothing to merge.
     fn worktree_has_update_lock(&self, p: &PendingUpdate) -> Result<bool> {
-        let worktree = self.cfg.worktree();
-        if !worktree.join("flake.lock").is_file() {
-            return Ok(false);
-        }
-        let actual = git::hash_object(&worktree, "flake.lock")?;
-        is_update_lock(&actual, &p.lock_hash, || {
-            git::blob_at(&self.cfg.flake, &p.main_rev, "flake.lock")
-        })
+        worktree_has_update_lock(&self.cfg.flake, &self.cfg.worktree(), p)
     }
 
     /// Evaluation only: nothing is downloaded or built. Cheap enough to run
@@ -1306,38 +1299,51 @@ impl Worker {
     }
 
     fn merge_back(&self, p: &PendingUpdate) -> Result<()> {
-        let flake = &self.cfg.flake;
-        let worktree = self.cfg.worktree();
-
-        if git::lock_changed(&worktree)? {
-            git::commit_lock(&worktree)?;
-        }
-        // Whatever is about to land on main -- or already has -- must be the
-        // update's lock. A worktree reset by a later check leaves the branch
-        // sitting on main with main's own lock, which would otherwise read as
-        // "already merged" below.
-        let branch_lock = git::blob_at(flake, &self.cfg.branch, "flake.lock")?;
-        if !is_update_lock(&branch_lock, &p.lock_hash, || {
-            git::blob_at(flake, &p.main_rev, "flake.lock")
-        })? {
-            bail!(
-                "branch '{}' does not carry the checked flake.lock (the worktree was reset \
-                 by a later check); nothing was merged",
-                self.cfg.branch
-            );
-        }
-        // Already merged by an earlier, partially completed apply.
-        if git::rev_parse(flake, "main")? == git::rev_parse(flake, &self.cfg.branch)? {
-            return Ok(());
-        }
-        if git::path_dirty(flake, "flake.lock")? {
-            bail!("flake.lock was modified locally during the apply");
-        }
-        if git::rev_parse(flake, "main")? != p.main_rev {
-            bail!("main moved during the apply");
-        }
-        git::merge_back(flake, &self.cfg.branch)
+        merge_lock(&self.cfg.flake, &self.cfg.worktree(), &self.cfg.branch, p)
     }
+}
+
+/// Does `worktree` hold the lock of update `p`? See
+/// [`Worker::worktree_has_update_lock`].
+fn worktree_has_update_lock(flake: &Path, worktree: &Path, p: &PendingUpdate) -> Result<bool> {
+    if !worktree.join("flake.lock").is_file() {
+        return Ok(false);
+    }
+    let actual = git::hash_object(worktree, "flake.lock")?;
+    is_update_lock(&actual, &p.lock_hash, || {
+        git::blob_at(flake, &p.main_rev, "flake.lock")
+    })
+}
+
+/// Commit the update's lock on `branch` and fast-forward `main` to it.
+fn merge_lock(flake: &Path, worktree: &Path, branch: &str, p: &PendingUpdate) -> Result<()> {
+    if git::lock_changed(worktree)? {
+        git::commit_lock(worktree)?;
+    }
+    // Whatever is about to land on main -- or already has -- must be the
+    // update's lock. A worktree reset by a later check leaves the branch
+    // sitting on main with main's own lock, which would otherwise read as
+    // "already merged" below.
+    let branch_lock = git::blob_at(flake, branch, "flake.lock")?;
+    if !is_update_lock(&branch_lock, &p.lock_hash, || {
+        git::blob_at(flake, &p.main_rev, "flake.lock")
+    })? {
+        bail!(
+            "branch '{branch}' does not carry the checked flake.lock (the worktree was reset \
+             by a later check); nothing was merged"
+        );
+    }
+    // Already merged by an earlier, partially completed apply.
+    if git::rev_parse(flake, "main")? == git::rev_parse(flake, branch)? {
+        return Ok(());
+    }
+    if git::path_dirty(flake, "flake.lock")? {
+        bail!("flake.lock was modified locally during the apply");
+    }
+    if git::rev_parse(flake, "main")? != p.main_rev {
+        bail!("main moved during the apply");
+    }
+    git::merge_back(flake, branch)
 }
 
 /// Is `actual` (a `flake.lock` blob id) the lock of the update identified by
@@ -1654,5 +1660,114 @@ mod tests {
         );
         let idle = Schedule::new(Some(Duration::from_secs(86_400 * 30)), now);
         assert_eq!(idle.wakeup(now), Schedule::IDLE);
+    }
+
+    use crate::updater::git::tests::{commit_all, scratch_repo};
+    use nixos_update_manager::Counts;
+
+    /// A scratch repo with its update worktree, and the update a check would
+    /// have recorded: `checked\n` written over main's `flake.lock`.
+    fn checked_update(name: &str) -> (PathBuf, PathBuf, PendingUpdate) {
+        let repo = scratch_repo(name);
+        let wt = repo.parent().unwrap().join("worktree");
+        // The worktree shares the repo's config, so this lets `commit_lock`
+        // commit in a sandbox with no git identity.
+        git::git(&repo, &["config", "user.name", "test"]).unwrap();
+        git::git(&repo, &["config", "user.email", "test@example.invalid"]).unwrap();
+        git::git(&repo, &["config", "commit.gpgsign", "false"]).unwrap();
+        git::ensure_worktree(&repo, &wt, "nixos-update").unwrap();
+        std::fs::write(wt.join("flake.lock"), "checked\n").unwrap();
+        let p = PendingUpdate {
+            summary: Summary {
+                total: Counts::default(),
+                system: Counts::default(),
+                home: Counts::default(),
+            },
+            system_path: Some("/nix/store/aaa".into()),
+            home_path: Some("/nix/store/bbb".into()),
+            main_rev: git::rev_parse(&repo, "main").unwrap(),
+            lock_hash: git::hash_object(&wt, "flake.lock").unwrap(),
+            packages: Vec::new(),
+            inputs: Vec::new(),
+            roots: Vec::new(),
+            plan: None,
+        };
+        (repo, wt, p)
+    }
+
+    #[test]
+    fn the_worktree_holds_the_lock_a_check_left_in_it() {
+        let (repo, wt, p) = checked_update("has-lock");
+        assert!(worktree_has_update_lock(&repo, &wt, &p).unwrap());
+    }
+
+    /// The restart case of #23: a later check's `ensure_worktree` reset throws
+    /// the lock away while the out-links survive.
+    #[test]
+    fn a_reset_worktree_no_longer_holds_the_update_lock() {
+        let (repo, wt, p) = checked_update("reset-lock");
+        git::ensure_worktree(&repo, &wt, "nixos-update").unwrap();
+        assert!(!worktree_has_update_lock(&repo, &wt, &p).unwrap());
+    }
+
+    #[test]
+    fn a_worktree_without_a_lock_file_does_not_hold_the_update_lock() {
+        let (repo, wt, p) = checked_update("no-lock");
+        std::fs::remove_file(wt.join("flake.lock")).unwrap();
+        assert!(!worktree_has_update_lock(&repo, &wt, &p).unwrap());
+    }
+
+    /// An old state.json has no `lock_hash`; any lock bump counts, main's own
+    /// lock (what a reset leaves) does not.
+    #[test]
+    fn an_update_without_lock_hash_is_judged_against_main_s_lock() {
+        let (repo, wt, mut p) = checked_update("v1-lock");
+        p.lock_hash = String::new();
+        assert!(worktree_has_update_lock(&repo, &wt, &p).unwrap());
+        git::ensure_worktree(&repo, &wt, "nixos-update").unwrap();
+        assert!(!worktree_has_update_lock(&repo, &wt, &p).unwrap());
+    }
+
+    #[test]
+    fn merging_the_checked_lock_fast_forwards_main_to_it() {
+        let (repo, wt, p) = checked_update("merge-ok");
+        merge_lock(&repo, &wt, "nixos-update", &p).unwrap();
+        assert_eq!(
+            git::blob_at(&repo, "main", "flake.lock").unwrap(),
+            p.lock_hash
+        );
+    }
+
+    /// The bug itself: after a reset the branch sits on main, which used to
+    /// read as "already merged" and report success with nothing merged.
+    #[test]
+    fn a_reset_worktree_is_not_reported_as_already_merged() {
+        let (repo, wt, p) = checked_update("merge-reset");
+        git::ensure_worktree(&repo, &wt, "nixos-update").unwrap();
+        let main_before = git::rev_parse(&repo, "main").unwrap();
+        assert!(merge_lock(&repo, &wt, "nixos-update", &p).is_err());
+        assert_eq!(git::rev_parse(&repo, "main").unwrap(), main_before);
+    }
+
+    /// A repeat after a real merge is still the quiet success it was meant to be.
+    #[test]
+    fn merging_twice_is_not_an_error() {
+        let (repo, wt, p) = checked_update("merge-twice");
+        merge_lock(&repo, &wt, "nixos-update", &p).unwrap();
+        merge_lock(&repo, &wt, "nixos-update", &p).unwrap();
+        assert_eq!(
+            git::blob_at(&repo, "main", "flake.lock").unwrap(),
+            p.lock_hash
+        );
+    }
+
+    #[test]
+    fn a_branch_carrying_another_lock_is_not_merged() {
+        let (repo, wt, p) = checked_update("merge-other");
+        std::fs::write(wt.join("flake.lock"), "other\n").unwrap();
+        commit_all(&wt, "someone else's bump");
+        let main_before = git::rev_parse(&repo, "main").unwrap();
+        assert!(merge_lock(&repo, &wt, "nixos-update", &p).is_err());
+        assert_eq!(git::rev_parse(&repo, "main").unwrap(), main_before);
     }
 }
