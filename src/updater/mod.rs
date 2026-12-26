@@ -212,6 +212,18 @@ pub enum Trigger {
     Scheduled,
 }
 
+/// GitHub's unauthenticated budget is counted per hour, so a rate-limited
+/// check is retried no later than this.
+const RATE_LIMIT_RETRY: Duration = Duration::from_secs(3600);
+/// Consecutive rate-limited scheduled checks retried without a word. The next
+/// one is reported as an ordinary failure: a flake that is over the budget at
+/// every check would otherwise never say that it has stopped checking.
+const QUIET_RATE_LIMITS: u32 = 3;
+/// The failure notification's body for a rate limit, in place of the tail of
+/// nix's error, which is a JSON blob.
+const RATE_LIMIT_BODY: &str = "GitHub's API rate limit was reached while updating flake \
+    inputs. A GitHub token in nix's access-tokens setting raises it.";
+
 /// The worker loop's timers: the periodic check, if one is configured, and
 /// the re-poll of a blocked checkout so the tray clears itself after a
 /// commit. Plain arithmetic over `Instant`s, so it can be tested.
@@ -249,6 +261,15 @@ impl Schedule {
     /// rather than panicking the way `now + interval` would.
     fn arm_check(&mut self, now: Instant) {
         self.next_check = self.interval.and_then(|interval| now.checked_add(interval));
+    }
+
+    /// Like `arm_check`, but no later than `RATE_LIMIT_RETRY` from now: the
+    /// budget that refused this check is refilled within the hour.
+    fn arm_retry(&mut self, now: Instant) {
+        self.next_check = self
+            .interval
+            .map(|interval| interval.min(RATE_LIMIT_RETRY))
+            .and_then(|delay| now.checked_add(delay));
     }
 
     fn check_due(&self, now: Instant) -> bool {
@@ -294,6 +315,9 @@ pub struct Worker {
     review: Option<Reviewer>,
     /// Shared with the tray, which is the only thing that can stop a build.
     canceller: Canceller,
+    /// Consecutive scheduled checks that hit GitHub's rate limit and were
+    /// retried quietly. Reset by any check that gets an answer.
+    rate_limited_checks: u32,
 }
 
 impl Worker {
@@ -314,6 +338,7 @@ impl Worker {
             last_error: None,
             review,
             canceller,
+            rate_limited_checks: 0,
         }
     }
 
@@ -540,6 +565,12 @@ impl Worker {
             _ => None,
         };
         let failing_already = self.last_error.is_some();
+        let prior = self.state.clone();
+        // The worktree reset at the top of `do_check` discards the pending
+        // update's lock; kept so a quiet retry can put it back.
+        let saved_lock = previous
+            .as_ref()
+            .and_then(|_| std::fs::read(self.cfg.worktree().join("flake.lock")).ok());
         self.set_state(State::Checking);
         if manual {
             self.notifier.status(
@@ -553,6 +584,9 @@ impl Worker {
         // Ahead of every arm below: the check is over whichever way it went,
         // and what follows is the outcome's own notification.
         self.notifier.clear_status();
+        if outcome.is_ok() {
+            self.rate_limited_checks = 0;
+        }
 
         match outcome {
             Ok(CheckOutcome::UpToDate) => {
@@ -603,13 +637,35 @@ impl Worker {
             }
             Err(err) => {
                 let message = format!("{err:#}");
+                if quiet_retry(trigger, &message, self.rate_limited_checks) {
+                    self.rate_limited_checks += 1;
+                    log::warn!(
+                        "scheduled check hit GitHub's API rate limit ({}/{QUIET_RATE_LIMITS}); \
+                         retrying quietly: {message}",
+                        self.rate_limited_checks
+                    );
+                    self.resume_after_quiet_failure(prior, saved_lock);
+                    // Not `arm_check`, which the end of this function would
+                    // otherwise apply over the earlier retry.
+                    self.schedule.arm_retry(Instant::now());
+                    return;
+                }
                 log::error!("check failed: {message}");
+                let limited = rate_limited(&message);
+                if !limited {
+                    self.rate_limited_checks = 0;
+                }
                 self.set_last_error(Some(ErrorReport::new(Operation::Check, message.clone())));
                 // A scheduled check that keeps failing the same way goes to
                 // the journal, not to the desktop every interval.
                 if manual || !failing_already {
+                    let body = if limited {
+                        RATE_LIMIT_BODY.to_string()
+                    } else {
+                        tail(&message, 3)
+                    };
                     self.notifier
-                        .failure("Update check failed".to_string(), tail(&message, 3));
+                        .failure("Update check failed".to_string(), body);
                 }
                 self.set_state(State::Error {
                     message: truncate(&message, 4000),
@@ -617,6 +673,47 @@ impl Worker {
             }
         }
         self.schedule.arm_check(Instant::now());
+    }
+
+    /// Put the daemon back where it was before a check that got no answer. A
+    /// pending update is only resumed if its lock can be put back in the
+    /// worktree exactly; otherwise it no longer describes anything buildable.
+    fn resume_after_quiet_failure(&mut self, prior: State, saved_lock: Option<Vec<u8>>) {
+        match prior {
+            State::UpdatesAvailable(pending) => {
+                let restored = match saved_lock {
+                    Some(lock) => self.restore_worktree_lock(&pending, &lock),
+                    None => Ok(false),
+                };
+                match restored {
+                    Ok(true) => self.set_state(State::UpdatesAvailable(pending)),
+                    other => {
+                        if let Err(err) = other {
+                            log::warn!("could not restore the pending lock: {err:#}");
+                        }
+                        log::info!("pending update no longer matches the worktree, discarding");
+                        state::clear_pending(&self.cfg.state_file());
+                        self.set_state(State::Idle);
+                    }
+                }
+            }
+            other => self.set_state(other),
+        }
+    }
+
+    /// Write a pending update's lock back into the worktree after `do_check`
+    /// reset it onto `main`. True only when the worktree is again exactly what
+    /// the update was checked as: `main` and the worktree both at `main_rev`,
+    /// and `flake.lock` hashing to `lock_hash`.
+    fn restore_worktree_lock(&self, pending: &PendingUpdate, lock: &[u8]) -> Result<bool> {
+        let worktree = self.cfg.worktree();
+        if git::rev_parse(&self.cfg.flake, "main")? != pending.main_rev
+            || git::rev_parse(&worktree, "HEAD")? != pending.main_rev
+        {
+            return Ok(false);
+        }
+        std::fs::write(worktree.join("flake.lock"), lock).context("restoring flake.lock")?;
+        Ok(git::hash_object(&worktree, "flake.lock")? == pending.lock_hash)
     }
 
     /// Evaluation only: nothing is downloaded or built. Cheap enough to run
@@ -1242,6 +1339,21 @@ fn auth_declined(stderr: &str) -> bool {
     s.contains("access denied") || s.contains("authentication") || s.contains("not authorized")
 }
 
+/// Did nix fail because GitHub's API rate limit refused to resolve an input?
+/// GitHub answers the primary limit with 403 or 429 and a body saying "API
+/// rate limit exceeded", and a secondary limit with "secondary rate limit";
+/// nix quotes both the status and the body in its error.
+fn rate_limited(message: &str) -> bool {
+    let m = message.to_lowercase();
+    m.contains("rate limit") && (m.contains("http error 403") || m.contains("http error 429"))
+}
+
+/// Is this failed check one to retry quietly? Only an unattended check: a
+/// manual one is someone waiting for an answer.
+fn quiet_retry(trigger: Trigger, message: &str, streak: u32) -> bool {
+    trigger == Trigger::Scheduled && rate_limited(message) && streak < QUIET_RATE_LIMITS
+}
+
 fn apply_helper() -> Result<PathBuf> {
     if let Ok(helper) = std::env::var("NIXOS_UPDATE_APPLY_HELPER") {
         return Ok(PathBuf::from(helper));
@@ -1312,6 +1424,86 @@ mod tests {
         let schedule = Schedule::new(Some(Duration::from_secs(u64::MAX)), now);
         assert!(!schedule.check_due(now));
         assert_eq!(schedule.wakeup(now), Schedule::IDLE);
+    }
+
+    const RATE_LIMIT_STDERR: &str = "error:
+       … while updating the lock file of flake 'git+file:///tmp/i17/ghe-403?ref=refs/heads/main&rev=328c574b1b140c376728b5bf53e48e7e509bd5fe'
+
+       … while updating the flake input 'baz'
+
+       … while fetching the input 'github:foo/baz?host=localhost'
+
+       error: unable to download 'https://localhost/api/v3/repos/foo/baz/commits/HEAD': HTTP error 403
+
+       response body:
+
+       {\"message\": \"API rate limit exceeded for 203.0.113.7. (But here's the good news: Authenticated requests get a higher rate limit. Check out the documentation for more details.)\", \"documentation_url\": \"https://docs.github.com/rest/overview/resources-in-the-rest-api#rate-limiting\"}
+";
+
+    fn rate_limit_message() -> String {
+        format!("nix flake update --flake /w failed:\n{RATE_LIMIT_STDERR}")
+    }
+
+    #[test]
+    fn a_github_rate_limit_is_recognised() {
+        assert!(rate_limited(&rate_limit_message()));
+        let as_429 = rate_limit_message().replace("HTTP error 403", "HTTP error 429");
+        assert!(rate_limited(&as_429));
+    }
+
+    #[test]
+    fn other_http_failures_are_not_a_rate_limit() {
+        assert!(!rate_limited(
+            "unable to download '.../commits/HEAD': HTTP error 404\n\nresponse body:\n\n{\"message\":\"Not Found\"}"
+        ));
+        assert!(!rate_limited(
+            "unable to download '.../commits/HEAD': HTTP error 403\n\nresponse body:\n\n{\"message\":\"Bad credentials\"}"
+        ));
+        assert!(!rate_limited(
+            "error: attribute 'rate limit' missing, no HTTP involved"
+        ));
+    }
+
+    #[test]
+    fn only_a_scheduled_check_retries_quietly() {
+        let msg = rate_limit_message();
+        assert!(!quiet_retry(Trigger::Manual, &msg, 0));
+        assert!(quiet_retry(Trigger::Scheduled, &msg, 0));
+        assert!(!quiet_retry(Trigger::Scheduled, "HTTP error 404", 0));
+    }
+
+    #[test]
+    fn quiet_retries_give_up_after_the_limit() {
+        let msg = rate_limit_message();
+        assert!(quiet_retry(Trigger::Scheduled, &msg, QUIET_RATE_LIMITS - 1));
+        assert!(!quiet_retry(Trigger::Scheduled, &msg, QUIET_RATE_LIMITS));
+    }
+
+    #[test]
+    fn a_rate_limit_retry_comes_no_later_than_an_hour() {
+        let now = Instant::now();
+        let mut schedule = Schedule::new(Some(Duration::from_secs(6 * 3600)), now);
+        schedule.arm_retry(now);
+        assert!(!schedule.check_due(now + Duration::from_secs(3599)));
+        assert!(schedule.check_due(now + Duration::from_secs(3600)));
+
+        let mut short = Schedule::new(Some(Duration::from_secs(600)), now);
+        short.arm_retry(now);
+        assert!(!short.check_due(now + Duration::from_secs(599)));
+        assert!(short.check_due(now + Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn a_rate_limit_retry_without_an_interval_never_comes_due() {
+        let now = Instant::now();
+        let mut schedule = Schedule::new(None, now);
+        schedule.arm_retry(now);
+        assert!(!schedule.check_due(now + Duration::from_secs(1_000_000)));
+        assert_eq!(schedule.wakeup(now), Schedule::IDLE);
+
+        let mut huge = Schedule::new(Some(Duration::from_secs(u64::MAX)), now);
+        huge.arm_retry(now);
+        assert!(huge.check_due(now + Duration::from_secs(3600)));
     }
 
     #[test]
