@@ -17,11 +17,11 @@ use nixos_update_manager::{BuildPlan, PackageChange, Scope};
 use crate::cancel::{CancelReason, Canceller};
 use crate::config::Config;
 use crate::icons::Icon;
-use crate::notify::{Notifier, ProgressNotification};
+use crate::notify::{Notify, ProgressDisplay};
 use crate::review::Reviewer;
 use crate::state::{self, PendingUpdate, Progress, State, Summary};
-use crate::tray::UpdateTray;
 use crate::troubleshoot::{self, Action, ErrorReport, Operation};
+use crate::ui::Ui;
 use crate::ApplyMode;
 
 /// Strip SGR escapes from one line of nix output. Nix colours its diffs and
@@ -144,34 +144,27 @@ enum ApplyOutcome {
     Stale { message: String },
 }
 
-fn push_state(tray: &ksni::Handle<UpdateTray>, state: State) {
-    tray.update(move |tray| tray.set_state(state.clone()));
-}
-
-/// Pushes a build's progress to the tray and the progress notification,
+/// Pushes a build's progress to the frontend and the progress notification,
 /// throttled to a change of a whole percent and at most once a second.
 ///
 /// The throttle is not cosmetic: a five-path build emits close to seven
 /// thousand log records, and every `tray.update` makes ksni re-hash every
-/// pixmap it serves. Boundaries (the start, between the two builds, the end)
-/// are reported unconditionally so the display never lags at a milestone.
+/// pixmap it serves. It stays here rather than in the frontend so that every
+/// [`Ui`] gets it for free. Boundaries (the start, between the two builds,
+/// the end) are reported unconditionally so the display never lags at a
+/// milestone.
 struct Reporter<'a> {
-    tray: &'a ksni::Handle<UpdateTray>,
-    notification: Option<ProgressNotification>,
+    ui: &'a dyn Ui,
+    notification: Option<Box<dyn ProgressDisplay>>,
     last: Instant,
     last_pct: Option<u8>,
 }
 
 impl<'a> Reporter<'a> {
-    fn new(
-        tray: &'a ksni::Handle<UpdateTray>,
-        notifier: &Notifier,
-        first: &Progress,
-        quiet: bool,
-    ) -> Self {
-        push_state(tray, State::Building(first.clone()));
+    fn new(ui: &'a dyn Ui, notifier: &dyn Notify, first: &Progress, quiet: bool) -> Self {
+        ui.progress(first);
         Self {
-            tray,
+            ui,
             notification: if quiet {
                 None
             } else {
@@ -187,7 +180,7 @@ impl<'a> Reporter<'a> {
         if !force && (self.last_pct == Some(pct) || self.last.elapsed() < Duration::from_secs(1)) {
             return;
         }
-        push_state(self.tray, State::Building(progress.clone()));
+        self.ui.progress(progress);
         if let Some(notification) = &mut self.notification {
             notification.update(progress);
         }
@@ -302,8 +295,9 @@ impl Schedule {
 
 pub struct Worker {
     cfg: Config,
-    notifier: Notifier,
-    tray: ksni::Handle<UpdateTray>,
+    notifier: Box<dyn Notify>,
+    /// The tray, in the daemon; a recording fake in the tests.
+    ui: Box<dyn Ui>,
     state: State,
     schedule: Schedule,
     /// The last failure, whichever operation it came from. Deliberately not
@@ -323,8 +317,8 @@ pub struct Worker {
 impl Worker {
     pub fn new(
         cfg: Config,
-        notifier: Notifier,
-        tray: ksni::Handle<UpdateTray>,
+        notifier: Box<dyn Notify>,
+        ui: Box<dyn Ui>,
         review: Option<Reviewer>,
         canceller: Canceller,
     ) -> Self {
@@ -332,7 +326,7 @@ impl Worker {
         Self {
             cfg,
             notifier,
-            tray,
+            ui,
             state: State::Idle,
             schedule,
             last_error: None,
@@ -344,9 +338,11 @@ impl Worker {
 
     /// The daemon is quitting. Every notification it holds open is either a
     /// stage that is no longer under way or a button wired to a channel with
-    /// nobody left to read it, so none of them outlive the tray.
+    /// nobody left to read it, so none of them outlive the tray -- which is
+    /// why they are closed first and the frontend is shut down after.
     pub fn shutdown(&self) {
         self.notifier.close_all();
+        self.ui.shutdown();
     }
 
     /// How long the main loop may wait for a command before calling
@@ -441,7 +437,7 @@ impl Worker {
 
     fn set_state(&mut self, state: State) {
         self.state = state.clone();
-        push_state(&self.tray, state);
+        self.ui.set_state(state);
     }
 
     /// Record (or clear) the failure the troubleshooting entries work from. The
@@ -457,7 +453,7 @@ impl Worker {
             self.notifier.clear_failure();
         }
         self.last_error = report;
-        self.tray.update(move |tray| tray.set_has_error(has_error));
+        self.ui.set_has_error(has_error);
     }
 
     fn busy(&self) -> bool {
@@ -897,7 +893,7 @@ impl Worker {
 
         let mut tracker = progress::Tracker::new();
         let mut reporter =
-            Reporter::new(&self.tray, &self.notifier, &tracker.snapshot(&plan), quiet);
+            Reporter::new(&*self.ui, &*self.notifier, &tracker.snapshot(&plan), quiet);
 
         let system_path = match nix::build_streaming(
             &system,
@@ -1769,5 +1765,340 @@ mod tests {
         let main_before = git::rev_parse(&repo, "main").unwrap();
         assert!(merge_lock(&repo, &wt, "nixos-update", &p).is_err());
         assert_eq!(git::rev_parse(&repo, "main").unwrap(), main_before);
+    }
+
+    // --- The worker against recording fakes (#4). ---------------------------
+
+    use std::sync::{Arc, Mutex};
+
+    /// One call the worker made on its frontend or its notifier, in the order
+    /// it made them. One log for both, so the interleaving is asserted too.
+    #[derive(Debug, Clone, PartialEq)]
+    enum Seen {
+        State(&'static str),
+        Progress(u8),
+        HasError(bool),
+        UiShutdown,
+        Info(String),
+        Status(String),
+        ClearStatus,
+        Blocked(String),
+        Error(String),
+        ProgressShown(u8),
+        ProgressUpdated(u8),
+        ProgressClosed,
+        Failure(String),
+        ClearFailure,
+        UpdatesAvailable { built: bool },
+        ClearPending,
+        CloseAll,
+    }
+
+    type Log = Arc<Mutex<Vec<Seen>>>;
+
+    fn state_name(state: &State) -> &'static str {
+        match state {
+            State::Idle => "Idle",
+            State::Checking => "Checking",
+            State::UpToDate { .. } => "UpToDate",
+            State::UpdatesAvailable(_) => "UpdatesAvailable",
+            State::Building(_) => "Building",
+            State::Applying => "Applying",
+            State::Error { .. } => "Error",
+            State::Blocked { .. } => "Blocked",
+        }
+    }
+
+    struct RecordingUi(Log);
+
+    impl Ui for RecordingUi {
+        fn set_state(&self, state: State) {
+            self.0.lock().unwrap().push(Seen::State(state_name(&state)));
+        }
+        fn progress(&self, progress: &Progress) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(Seen::Progress(progress.percent()));
+        }
+        fn set_has_error(&self, has_error: bool) {
+            self.0.lock().unwrap().push(Seen::HasError(has_error));
+        }
+        fn shutdown(&self) {
+            self.0.lock().unwrap().push(Seen::UiShutdown);
+        }
+    }
+
+    struct RecordingNotify(Log);
+
+    struct RecordingProgress(Log);
+
+    impl ProgressDisplay for RecordingProgress {
+        fn update(&mut self, progress: &Progress) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(Seen::ProgressUpdated(progress.percent()));
+        }
+        fn close(self: Box<Self>) {
+            self.0.lock().unwrap().push(Seen::ProgressClosed);
+        }
+    }
+
+    impl Notify for RecordingNotify {
+        fn info(&self, summary: &str, _body: &str) {
+            self.0.lock().unwrap().push(Seen::Info(summary.into()));
+        }
+        fn status(&self, _icon: Icon, summary: &str, _body: &str) {
+            self.0.lock().unwrap().push(Seen::Status(summary.into()));
+        }
+        fn clear_status(&self) {
+            self.0.lock().unwrap().push(Seen::ClearStatus);
+        }
+        fn blocked(&self, reason: &str) {
+            self.0.lock().unwrap().push(Seen::Blocked(reason.into()));
+        }
+        fn error(&self, summary: &str, _body: &str) {
+            self.0.lock().unwrap().push(Seen::Error(summary.into()));
+        }
+        fn progress(&self, progress: &Progress) -> Option<Box<dyn ProgressDisplay>> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(Seen::ProgressShown(progress.percent()));
+            Some(Box::new(RecordingProgress(self.0.clone())))
+        }
+        fn failure(&self, summary: String, _body: String) {
+            self.0.lock().unwrap().push(Seen::Failure(summary));
+        }
+        fn clear_failure(&self) {
+            self.0.lock().unwrap().push(Seen::ClearFailure);
+        }
+        fn updates_available(&self, pending: &PendingUpdate) {
+            self.0.lock().unwrap().push(Seen::UpdatesAvailable {
+                built: pending.built(),
+            });
+        }
+        fn clear_pending(&self) {
+            self.0.lock().unwrap().push(Seen::ClearPending);
+        }
+        fn close_all(&self) {
+            self.0.lock().unwrap().push(Seen::CloseAll);
+        }
+    }
+
+    fn take(log: &Log) -> Vec<Seen> {
+        std::mem::take(&mut *log.lock().unwrap())
+    }
+
+    /// A worker on a scratch checkout, with its cache next to it (outside the
+    /// repository, so the worktree it holds never makes `main` look dirty).
+    fn fake_worker(name: &str) -> (Worker, Log, PathBuf) {
+        let repo = scratch_repo(&format!("worker-{name}"));
+        git::git(&repo, &["config", "user.name", "test"]).unwrap();
+        git::git(&repo, &["config", "user.email", "test@example.invalid"]).unwrap();
+        git::git(&repo, &["config", "commit.gpgsign", "false"]).unwrap();
+        let cfg = Config {
+            flake: repo.clone(),
+            host: "test-host".into(),
+            user: "test".into(),
+            branch: "nixos-update".into(),
+            cache_dir: repo.parent().unwrap().join("cache"),
+            icon_dir: None,
+            terminal: None,
+            terminal_args: Vec::new(),
+            editor: "true".into(),
+            claude: "true".into(),
+            review_dialog: None,
+            check_interval: None,
+            auto_build: false,
+        };
+        std::fs::create_dir_all(&cfg.cache_dir).unwrap();
+        let log = Log::default();
+        let worker = Worker::new(
+            cfg,
+            Box::new(RecordingNotify(log.clone())),
+            Box::new(RecordingUi(log.clone())),
+            None,
+            Canceller::default(),
+        );
+        (worker, log, repo)
+    }
+
+    /// An unbuilt update as a check would have left it: the bumped lock in
+    /// the worktree and the record in state.json.
+    fn leave_unbuilt_update(worker: &Worker) -> PendingUpdate {
+        let wt = worker.cfg.worktree();
+        git::ensure_worktree(&worker.cfg.flake, &wt, &worker.cfg.branch).unwrap();
+        std::fs::write(wt.join("flake.lock"), "checked\n").unwrap();
+        let p = PendingUpdate {
+            summary: Summary {
+                total: Counts::default(),
+                system: Counts::default(),
+                home: Counts::default(),
+            },
+            system_path: None,
+            home_path: None,
+            main_rev: git::rev_parse(&worker.cfg.flake, "main").unwrap(),
+            lock_hash: git::hash_object(&wt, "flake.lock").unwrap(),
+            packages: Vec::new(),
+            inputs: Vec::new(),
+            roots: Vec::new(),
+            plan: None,
+        };
+        state::save_pending(&worker.cfg.state_file(), &p).unwrap();
+        p
+    }
+
+    fn building(paths: u32, done: u64) -> Progress {
+        Progress {
+            plan: BuildPlan {
+                paths,
+                ..BuildPlan::default()
+            },
+            paths_done: done,
+            ..Progress::default()
+        }
+    }
+
+    /// The seam itself: a dirty checkout reaches the frontend as a state and
+    /// the desktop as one notification, with no tray and no bus.
+    #[test]
+    fn a_dirty_checkout_blocks_through_the_seam() {
+        let (mut worker, log, repo) = fake_worker("blocked");
+        std::fs::write(repo.join("dirty.txt"), "x\n").unwrap();
+
+        worker.restore();
+
+        let reason = format!("Local changes in {}: dirty.txt", repo.display());
+        assert_eq!(
+            take(&log),
+            vec![Seen::Blocked(reason), Seen::State("Blocked")]
+        );
+    }
+
+    /// Guards against a wrong fix that notifies on every `set_state` of
+    /// Blocked: the notice is on the transition only.
+    #[test]
+    fn a_check_while_still_blocked_does_not_notify_again() {
+        let (mut worker, log, repo) = fake_worker("blocked-twice");
+        std::fs::write(repo.join("dirty.txt"), "x\n").unwrap();
+        worker.restore();
+        take(&log);
+
+        worker.check(Trigger::Manual);
+
+        assert_eq!(take(&log), vec![Seen::State("Blocked")]);
+    }
+
+    #[test]
+    fn a_valid_pending_update_is_restored_to_the_frontend() {
+        let (mut worker, log, _repo) = fake_worker("restore-pending");
+        leave_unbuilt_update(&worker);
+
+        worker.restore();
+
+        assert_eq!(take(&log), vec![Seen::State("UpdatesAvailable")]);
+        assert!(matches!(worker.state, State::UpdatesAvailable(_)));
+    }
+
+    #[test]
+    fn a_stale_pending_update_is_discarded_silently() {
+        let (mut worker, log, repo) = fake_worker("restore-stale");
+        leave_unbuilt_update(&worker);
+        std::fs::write(repo.join("other.txt"), "moved\n").unwrap();
+        commit_all(&repo, "main moves on");
+
+        worker.restore();
+
+        assert_eq!(take(&log), Vec::<Seen>::new());
+        assert!(!worker.cfg.state_file().exists());
+    }
+
+    /// A build of an update whose `main` moved is refused before nix is ever
+    /// run, and the order of what the user sees is part of the contract: the
+    /// offer is withdrawn before the build starts.
+    #[test]
+    fn building_a_stale_update_reports_it_and_goes_idle() {
+        let (mut worker, log, repo) = fake_worker("build-stale");
+        leave_unbuilt_update(&worker);
+        worker.restore();
+        take(&log);
+        std::fs::write(repo.join("other.txt"), "moved\n").unwrap();
+        commit_all(&repo, "main moves on");
+
+        worker.build(Trigger::Manual);
+
+        assert_eq!(
+            take(&log),
+            vec![
+                Seen::ClearPending,
+                Seen::State("Building"),
+                Seen::Error("Update no longer applies".into()),
+                Seen::State("Idle"),
+            ]
+        );
+        assert!(!worker.cfg.state_file().exists());
+    }
+
+    /// Guards the ordering `main.rs` used to get by calling `tray.shutdown()`
+    /// itself: notifications go first, then the frontend.
+    #[test]
+    fn shutdown_closes_notifications_before_the_frontend() {
+        let (worker, log, _repo) = fake_worker("shutdown");
+        worker.shutdown();
+        assert_eq!(take(&log), vec![Seen::CloseAll, Seen::UiShutdown]);
+    }
+
+    /// The throttle stays in the worker, so every frontend gets it.
+    #[test]
+    fn the_reporter_throttles_before_the_frontend_sees_anything() {
+        let log = Log::default();
+        let ui = RecordingUi(log.clone());
+        let notify = RecordingNotify(log.clone());
+
+        let mut reporter = Reporter::new(&ui, &notify, &building(100, 0), false);
+        assert_eq!(take(&log), vec![Seen::Progress(0), Seen::ProgressShown(0)]);
+
+        // Inside the second: dropped, however far it moved.
+        reporter.report(&building(100, 50), false);
+        assert_eq!(take(&log), Vec::<Seen>::new());
+
+        // A boundary is reported regardless.
+        reporter.report(&building(100, 50), true);
+        assert_eq!(
+            take(&log),
+            vec![Seen::Progress(50), Seen::ProgressUpdated(50)]
+        );
+
+        // A second later but the same whole percent: still dropped.
+        reporter.last = Instant::now() - Duration::from_secs(2);
+        reporter.report(&building(1000, 504), false);
+        assert_eq!(take(&log), Vec::<Seen>::new());
+
+        // A second later and a new percent: reported.
+        reporter.report(&building(100, 51), false);
+        assert_eq!(
+            take(&log),
+            vec![Seen::Progress(51), Seen::ProgressUpdated(51)]
+        );
+
+        reporter.finish();
+        assert_eq!(take(&log), vec![Seen::ProgressClosed]);
+    }
+
+    /// An unattended build never asks for a progress notification, so there
+    /// is nothing to close at the end -- but the frontend still gets the bar.
+    #[test]
+    fn a_quiet_reporter_drives_the_frontend_only() {
+        let log = Log::default();
+        let ui = RecordingUi(log.clone());
+        let notify = RecordingNotify(log.clone());
+
+        let mut reporter = Reporter::new(&ui, &notify, &building(10, 0), true);
+        reporter.report(&building(10, 10), true);
+        reporter.finish();
+
+        assert_eq!(take(&log), vec![Seen::Progress(0), Seen::Progress(100)]);
     }
 }

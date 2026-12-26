@@ -619,6 +619,92 @@ impl Notifier {
     }
 }
 
+/// What the worker asks of the desktop's notifications. [`Notifier`] is the
+/// one implementation the daemon ships; the seam lets the worker's tests
+/// record what would have been shown instead of talking to a bus. Each method
+/// is documented on the [`Notifier`] method of the same name, which is the
+/// contract: ownership, timeouts and withdrawal live there, not here.
+pub trait Notify {
+    fn info(&self, summary: &str, body: &str);
+    fn status(&self, icon: Icon, summary: &str, body: &str);
+    fn clear_status(&self);
+    fn blocked(&self, reason: &str);
+    fn error(&self, summary: &str, body: &str);
+    /// `None` when nothing will be shown; the tray is then the only display.
+    fn progress(&self, progress: &Progress) -> Option<Box<dyn ProgressDisplay>>;
+    fn failure(&self, summary: String, body: String);
+    fn clear_failure(&self);
+    fn updates_available(&self, pending: &PendingUpdate);
+    fn clear_pending(&self);
+    fn close_all(&self);
+}
+
+/// A shown build-progress notification, updated in place and closed when the
+/// build ends.
+pub trait ProgressDisplay {
+    fn update(&mut self, progress: &Progress);
+    fn close(self: Box<Self>);
+}
+
+impl ProgressDisplay for ProgressNotification {
+    fn update(&mut self, progress: &Progress) {
+        ProgressNotification::update(self, progress);
+    }
+
+    fn close(self: Box<Self>) {
+        ProgressNotification::close(*self);
+    }
+}
+
+/// Pure delegation to the inherent methods above, which keep the bodies and
+/// the doc comments. Inherent methods win method resolution, so none of these
+/// calls itself.
+impl Notify for Notifier {
+    fn info(&self, summary: &str, body: &str) {
+        Notifier::info(self, summary, body);
+    }
+
+    fn status(&self, icon: Icon, summary: &str, body: &str) {
+        Notifier::status(self, icon, summary, body);
+    }
+
+    fn clear_status(&self) {
+        Notifier::clear_status(self);
+    }
+
+    fn blocked(&self, reason: &str) {
+        Notifier::blocked(self, reason);
+    }
+
+    fn error(&self, summary: &str, body: &str) {
+        Notifier::error(self, summary, body);
+    }
+
+    fn progress(&self, progress: &Progress) -> Option<Box<dyn ProgressDisplay>> {
+        Notifier::progress(self, progress).map(|n| Box::new(n) as Box<dyn ProgressDisplay>)
+    }
+
+    fn failure(&self, summary: String, body: String) {
+        Notifier::failure(self, summary, body);
+    }
+
+    fn clear_failure(&self) {
+        Notifier::clear_failure(self);
+    }
+
+    fn updates_available(&self, pending: &PendingUpdate) {
+        Notifier::updates_available(self, pending);
+    }
+
+    fn clear_pending(&self) {
+        Notifier::clear_pending(self);
+    }
+
+    fn close_all(&self) {
+        Notifier::close_all(self);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,32 @@
+//! What the worker pushes to a frontend.
+//!
+//! The worker never talks to the tray directly: it holds a `Box<dyn Ui>`, and
+//! `tray.rs`'s `ksni::Handle<UpdateTray>` is the one implementation the daemon
+//! ships. The seam exists so the state machine can run without a desktop --
+//! the tests drive `Worker` against a recording fake -- and so a second
+//! frontend has somewhere to plug in.
+//!
+//! Every method is fire-and-forget and must not block: the worker calls these
+//! from the middle of a build, between reads of nix's log pipe. Throttling is
+//! the worker's job (see `Reporter` in `updater/mod.rs`), not the frontend's.
+
+use crate::state::{Progress, State};
+
+pub trait Ui {
+    /// The worker's state changed. Called on every transition, including
+    /// the first `State::Building` of a build.
+    fn set_state(&self, state: State);
+
+    /// The running build moved on. Already throttled by the worker to a
+    /// whole-percent change, at most once a second, plus the boundaries.
+    /// Does not change the worker's own state, which stays `Building`.
+    fn progress(&self, progress: &Progress);
+
+    /// Whether the worker holds a failure report. The report itself stays
+    /// with the worker; a frontend only needs to know one exists.
+    fn set_has_error(&self, has_error: bool);
+
+    /// The daemon is quitting. Called last, after every notification the
+    /// worker owned has been taken down.
+    fn shutdown(&self);
+}

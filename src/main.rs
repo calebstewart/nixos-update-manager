@@ -8,6 +8,7 @@ mod state;
 mod test_support;
 mod tray;
 mod troubleshoot;
+mod ui;
 mod updater;
 
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -89,7 +90,8 @@ fn main() -> Result<()> {
 
     let notifier = notify::Notifier::new(tx.clone(), icons);
     let reviewer = review_dialog.map(|dialog| review::Reviewer::new(tx, dialog));
-    let mut worker = updater::Worker::new(cfg, notifier, tray.clone(), reviewer, canceller);
+    let mut worker =
+        updater::Worker::new(cfg, Box::new(notifier), Box::new(tray), reviewer, canceller);
     worker.restore();
 
     // The timeout is the worker's own schedule: the periodic check, if one is
@@ -108,6 +110,5 @@ fn main() -> Result<()> {
     }
 
     worker.shutdown();
-    tray.shutdown();
     Ok(())
 }
