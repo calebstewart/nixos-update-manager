@@ -936,10 +936,7 @@ impl Worker {
         reporter.report(&tracker.snapshot(&plan), true);
         reporter.finish();
 
-        let system_diff = diff::parse(&nix::diff_closures(
-            Path::new("/run/current-system"),
-            &system_path,
-        )?);
+        let system_diff = diff::parse(&nix::diff_closures(&current_system(), &system_path)?);
         let home_diff = match self.cfg.home_profile() {
             Some(profile) => diff::parse(&nix::diff_closures(&profile, &home_path)?),
             None => {
@@ -1141,8 +1138,8 @@ impl Worker {
         // profile and boot entry. Both are skipped when already done.
         let helper_action = match mode.system_action() {
             SystemAction::Switch
-                if std::fs::canonicalize("/run/current-system")
-                    .context("resolving /run/current-system")?
+                if std::fs::canonicalize(current_system())
+                    .with_context(|| format!("resolving {}", current_system().display()))?
                     != system_path =>
             {
                 Some("switch")
@@ -1212,7 +1209,7 @@ impl Worker {
     /// the user manager's environment, which on NixOS carries the profile
     /// PATH the script needs for `nix-env`, `nix` and `systemctl`.
     fn run_home_activation(&self, home_path: &Path) -> Result<()> {
-        let output = Command::new("systemd-run")
+        let output = Command::new(systemd_run())
             .args([
                 "--user",
                 "--wait",
@@ -1239,10 +1236,10 @@ impl Worker {
     /// `switch` and `boot` set) or the running system points at the new
     /// generation.
     fn os_done(&self, system_path: &Path) -> bool {
-        let profile = std::fs::canonicalize("/nix/var/nix/profiles/system")
+        let profile = std::fs::canonicalize(system_profile())
             .map(|path| path == system_path)
             .unwrap_or(false);
-        let running = std::fs::canonicalize("/run/current-system")
+        let running = std::fs::canonicalize(current_system())
             .map(|path| path == system_path)
             .unwrap_or(false);
         profile || running
@@ -1269,7 +1266,7 @@ impl Worker {
     fn run_system_helper(&self, action: &str, system_path: &str) -> Result<HelperOutcome> {
         let helper = apply_helper()?;
         log::info!("running system {action} via run0: {system_path}");
-        let output = Command::new("run0")
+        let output = Command::new(run0())
             .arg("--pipe")
             .arg(helper)
             .arg(action)
@@ -1420,6 +1417,43 @@ fn rate_limited(message: &str) -> bool {
 /// manual one is someone waiting for an answer.
 fn quiet_retry(trigger: Trigger, message: &str, streak: u32) -> bool {
     trigger == Trigger::Scheduled && rate_limited(message) && streak < QUIET_RATE_LIMITS
+}
+
+/// A program or path outside the checkout that the build, apply and restore
+/// paths reach for, overridable from the environment the way nix itself is
+/// (`NIXOS_UPDATE_NIX`, in `nix.rs`). The overrides exist so the tests can
+/// run the pipeline end to end against stand-ins; a real session sets none of
+/// them, and the defaults are what the daemon has always used.
+fn seam(var: &str, default: &str) -> PathBuf {
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(default))
+}
+
+/// The running system. `NIXOS_UPDATE_CURRENT_SYSTEM` in the tests.
+fn current_system() -> PathBuf {
+    seam("NIXOS_UPDATE_CURRENT_SYSTEM", "/run/current-system")
+}
+
+/// The system profile, which both `switch` and `boot` set.
+/// `NIXOS_UPDATE_SYSTEM_PROFILE` in the tests.
+fn system_profile() -> PathBuf {
+    seam(
+        "NIXOS_UPDATE_SYSTEM_PROFILE",
+        "/nix/var/nix/profiles/system",
+    )
+}
+
+/// Resolved from PATH, never the wrapper: see [`Worker::run_system_helper`].
+/// `NIXOS_UPDATE_RUN0` in the tests.
+fn run0() -> PathBuf {
+    seam("NIXOS_UPDATE_RUN0", "run0")
+}
+
+/// Resolved from PATH, never the wrapper: see [`Worker::run_home_activation`].
+/// `NIXOS_UPDATE_SYSTEMD_RUN` in the tests.
+fn systemd_run() -> PathBuf {
+    seam("NIXOS_UPDATE_SYSTEMD_RUN", "systemd-run")
 }
 
 fn apply_helper() -> Result<PathBuf> {
@@ -1779,17 +1813,21 @@ mod tests {
         Progress(u8),
         HasError(bool),
         UiShutdown,
-        Info(String),
+        /// Summary and body: the body is what tells a boot-only apply, or a
+        /// caveat, from a plain success.
+        Info(String, String),
         Status(String),
         ClearStatus,
         Blocked(String),
-        Error(String),
+        Error(String, String),
         ProgressShown(u8),
         ProgressUpdated(u8),
         ProgressClosed,
         Failure(String),
         ClearFailure,
-        UpdatesAvailable { built: bool },
+        UpdatesAvailable {
+            built: bool,
+        },
         ClearPending,
         CloseAll,
     }
@@ -1846,8 +1884,11 @@ mod tests {
     }
 
     impl Notify for RecordingNotify {
-        fn info(&self, summary: &str, _body: &str) {
-            self.0.lock().unwrap().push(Seen::Info(summary.into()));
+        fn info(&self, summary: &str, body: &str) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(Seen::Info(summary.into(), body.into()));
         }
         fn status(&self, _icon: Icon, summary: &str, _body: &str) {
             self.0.lock().unwrap().push(Seen::Status(summary.into()));
@@ -1858,8 +1899,11 @@ mod tests {
         fn blocked(&self, reason: &str) {
             self.0.lock().unwrap().push(Seen::Blocked(reason.into()));
         }
-        fn error(&self, summary: &str, _body: &str) {
-            self.0.lock().unwrap().push(Seen::Error(summary.into()));
+        fn error(&self, summary: &str, body: &str) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(Seen::Error(summary.into(), body.into()));
         }
         fn progress(&self, progress: &Progress) -> Option<Box<dyn ProgressDisplay>> {
             self.0
@@ -2034,7 +2078,10 @@ mod tests {
             vec![
                 Seen::ClearPending,
                 Seen::State("Building"),
-                Seen::Error("Update no longer applies".into()),
+                Seen::Error(
+                    "Update no longer applies".into(),
+                    "main moved since the last check; run Check for updates again.".into()
+                ),
                 Seen::State("Idle"),
             ]
         );
@@ -2101,4 +2148,8 @@ mod tests {
 
         assert_eq!(take(&log), vec![Seen::Progress(0), Seen::Progress(100)]);
     }
+
+    // The pipeline end to end, against stand-ins (#5): check, build, apply
+    // and restore, driven through the recording fakes above.
+    mod pipeline;
 }

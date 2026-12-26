@@ -9,6 +9,17 @@
 //! `/bin/sh` child instead, and this process never holds it open for writing.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+/// The environment is process-global, and the stand-ins are chosen through
+/// it (`NIXOS_UPDATE_NIX` and the seams next to `apply_helper` in
+/// `updater/mod.rs`). Every test that sets one of those variables holds this
+/// for as long as they are set, so no two of them see each other's fakes. A
+/// test that panicked while holding it poisoned nothing worth refusing over.
+pub fn env_lock() -> MutexGuard<'static, ()> {
+    static ENV: Mutex<()> = Mutex::new(());
+    ENV.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// A scratch directory under the temp dir, unique to this test process, so
 /// two `cargo test` runs on one machine do not rewrite each other's scripts.
