@@ -171,13 +171,9 @@ mod tests {
         path
     }
 
-    /// The env var is process-global, so the two tests that set it must not
-    /// run at once.
-    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn streams_events_and_resolves_the_out_link() {
-        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::test_support::env_lock();
         let dir = std::env::temp_dir().join("nixos-update-manager-nix-test-ok");
         std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("target");
@@ -215,7 +211,7 @@ mod tests {
 
     #[test]
     fn a_cancel_while_nix_runs_is_reported_as_such() {
-        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::test_support::env_lock();
         let nix = fake_nix(
             "nix-slow",
             "echo '@nix {\"action\":\"msg\",\"level\":0,\"msg\":\"still going\"}' >&2\nexec sleep 30\n",

@@ -1,0 +1,1073 @@
+//! The worker's pipeline end to end, against stand-ins (#5).
+//!
+//! `fake_worker` gives the worker a real scratch checkout; `StandIns` gives
+//! it everything else it runs: nix (`NIXOS_UPDATE_NIX`), run0 and the
+//! privileged helper, `systemd-run` and the home generation's `activate`,
+//! and the running system, system profile and home profile it compares
+//! against. Each stand-in is a shell script that appends one line per call
+//! to `calls` and is steered by knob files next to it, so a test reads as
+//! "set these knobs, drive the worker, assert what the user was shown".
+
+use super::*;
+
+use std::ffi::OsString;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::MutexGuard;
+
+/// The lock the stand-in `nix flake update` writes when an update exists.
+const UPDATED_LOCK: &str = "updated\n";
+
+/// What a check of the stand-ins finds, and a build of them installs:
+/// firefox and eza upgraded, one package added.
+const SUMMARY: &str = "2 updated, 1 new, 0 removed";
+
+const ROOTS_SYSTEM_OLD: &str = r#"[{"name":"firefox","version":"154.0"}]"#;
+const ROOTS_SYSTEM_NEW: &str = r#"[{"name":"firefox","version":"155.0"}]"#;
+const ROOTS_HOME_OLD: &str = r#"[{"name":"eza","version":"0.23.5"}]"#;
+const ROOTS_HOME_NEW: &str =
+    r#"[{"name":"eza","version":"0.23.6"},{"name":"fresh","version":"1.0"}]"#;
+const FLAKE_UPDATE_LOG: &str = "\
+warning: updating lock file \"/w/flake.lock\":
+\u{2022} Updated input 'nixpkgs':
+    'github:NixOS/nixpkgs/801bef6abd86b91e51083066b83fb354a11fc640' (2026-08-20)
+  \u{2192} 'github:NixOS/nixpkgs/56c02bcb2a1e1de4dcd0d1d0f7ab0b0e0c9d3f11' (2026-09-04)
+";
+const DRY_RUN_LOG: &str = "\
+these 2 paths will be fetched (1.0 MiB download, 2.0 MiB unpacked):
+  /nix/store/aaa-firefox-155.0
+  /nix/store/bbb-eza-0.23.6
+";
+const DIFF_SYSTEM: &str = "firefox: 154.0 \u{2192} 155.0, +1.2 MiB\n";
+const DIFF_HOME: &str = "\
+eza: 0.23.5 \u{2192} 0.23.6, +10.0 KiB
+fresh: \u{2205} \u{2192} 1.0, +2.0 KiB
+";
+
+/// `nix`, dispatched on its subcommand. `@D@` is the stand-ins' directory
+/// and `@STORE@` their store, substituted when the script is written.
+///
+/// - `flake update` writes `update.lock` over the worktree's lock (and
+///   logs the input that moved) if that knob exists, else changes nothing;
+///   `update.fail` makes it fail with that file as its stderr.
+/// - `eval` prints the new roots when the worktree holds `update.lock`,
+///   the old ones otherwise -- so the old side is what `main` has.
+/// - `build --dry-run` prints a two-path plan; a real build reports one
+///   path done and points the out-link at `@STORE@/<side>-new`, unless
+///   `build-<side>.hang` (sleep until interrupted) or `build-<side>.fail`
+///   (fail with that file as its stderr) says otherwise.
+/// - `store diff-closures` prints the canned diff for the side.
+const NIX: &str = r#"#!/bin/sh
+D='@D@'
+[ "$1" = --extra-experimental-features ] && shift 2
+echo "nix $*" >> "$D/calls"
+case "$1" in
+flake)
+  if [ -f "$D/update.fail" ]; then cat "$D/update.fail" >&2; exit 1; fi
+  if [ -f "$D/update.lock" ]; then
+    cp "$D/update.lock" "$4/flake.lock"
+    cat "$D/flake-update.log" >&2
+  fi
+  ;;
+eval)
+  case "$3" in *systemPackages) side=system ;; *) side=home ;; esac
+  if [ -f "$D/update.lock" ] && [ "$(cat "${3%%#*}/flake.lock")" = "$(cat "$D/update.lock")" ]; then
+    cat "$D/roots-$side-new.json"
+  else
+    cat "$D/roots-$side-old.json"
+  fi
+  ;;
+build)
+  if [ "$2" = --dry-run ]; then cat "$D/dry-run.log" >&2; exit 0; fi
+  case "$2" in *nixosConfigurations*) side=system ;; *) side=home ;; esac
+  if [ -f "$D/build-$side.hang" ]; then touch "$D/build-started"; exec sleep 30; fi
+  if [ -f "$D/build-$side.fail" ]; then cat "$D/build-$side.fail" >&2; exit 1; fi
+  echo '@nix {"action":"start","id":1,"type":103,"text":""}' >&2
+  echo '@nix {"action":"result","id":1,"type":105,"fields":[1,1,0,0]}' >&2
+  ln -sfn "@STORE@/$side-new" "$4"
+  ;;
+store)
+  case "${4##*/}" in system-*) cat "$D/diff-system" ;; *) cat "$D/diff-home" ;; esac
+  ;;
+*)
+  echo "stand-in nix: unexpected arguments: $*" >&2
+  exit 1
+  ;;
+esac
+"#;
+
+/// `run0 --pipe <helper> <action> <path>`: runs the rest of its command
+/// line, or with `run0.declined` refuses the way a dismissed polkit
+/// dialog does.
+const RUN0: &str = r#"#!/bin/sh
+D='@D@'
+echo "run0 $*" >> "$D/calls"
+if [ -f "$D/run0.declined" ]; then
+  echo 'Failed to start transient service unit: Access denied' >&2
+  exit 1
+fi
+[ "$1" = --pipe ] && shift
+exec "$@"
+"#;
+
+/// The privileged helper: sets the system profile and, for `switch`, the
+/// running system, the way `nix-env --set` and `switch-to-configuration`
+/// would. `helper.fail` fails before touching either;
+/// `helper.moves-main` commits to `main` mid-apply, the way a user at the
+/// keyboard might; `helper.units-failed` finishes the switch and exits 4
+/// with that file as its stderr.
+const HELPER: &str = r#"#!/bin/sh
+D='@D@'
+echo "helper $*" >> "$D/calls"
+if [ -f "$D/helper.fail" ]; then cat "$D/helper.fail" >&2; exit 1; fi
+ln -sfn "$2" "$D/system-profile"
+if [ "$1" = switch ]; then ln -sfn "$2" "$D/current-system"; fi
+if [ -f "$D/helper.moves-main" ]; then
+  git -C '@FLAKE@' -c user.name=test -c user.email=test@example.invalid \
+    -c commit.gpgsign=false commit -q --allow-empty -m 'committed during the apply'
+fi
+if [ -f "$D/helper.units-failed" ]; then cat "$D/helper.units-failed" >&2; exit 4; fi
+exit 0
+"#;
+
+/// `systemd-run --user --wait ... <activate>`: runs its last argument.
+const SYSTEMD_RUN: &str = r#"#!/bin/sh
+D='@D@'
+echo "systemd-run $*" >> "$D/calls"
+while [ $# -gt 1 ]; do shift; done
+exec "$1"
+"#;
+
+/// The new home generation's `activate`: points the home profile at
+/// itself, and records which lock `main` carried when it ran -- the
+/// merge has to have happened by then.
+const ACTIVATE: &str = r#"#!/bin/sh
+echo "activate main-lock=$(git -C '@FLAKE@' show main:flake.lock)" >> '@D@/calls'
+ln -sfn '@STORE@/home-new' '@STATE@/nix/profiles/home-manager'
+"#;
+
+/// Every variable the stand-ins are chosen through.
+const STAND_IN_VARS: [&str; 7] = [
+    "NIXOS_UPDATE_NIX",
+    "NIXOS_UPDATE_APPLY_HELPER",
+    "NIXOS_UPDATE_RUN0",
+    "NIXOS_UPDATE_SYSTEMD_RUN",
+    "NIXOS_UPDATE_CURRENT_SYSTEM",
+    "NIXOS_UPDATE_SYSTEM_PROFILE",
+    "XDG_STATE_HOME",
+];
+
+/// The stand-ins for one test, installed in the environment for as long
+/// as this lives. Holds the crate's environment lock throughout, and puts
+/// back whatever the variables were on drop -- panics included.
+struct StandIns {
+    dir: PathBuf,
+    store: PathBuf,
+    saved: Vec<(&'static str, Option<OsString>)>,
+    _env: MutexGuard<'static, ()>,
+}
+
+impl StandIns {
+    /// Next to the worker's scratch checkout, which `scratch_repo` wiped,
+    /// so nothing survives from an earlier run. The system starts out
+    /// running `system-old` and home on `home-old`.
+    fn new(worker: &Worker) -> Self {
+        use std::os::unix::fs::symlink;
+
+        let env = crate::test_support::env_lock();
+        let root = worker.cfg.flake.parent().unwrap();
+        let dir = root.join("stand-ins");
+        for side in ["system-old", "system-new", "home-old", "home-new"] {
+            std::fs::create_dir_all(dir.join("store").join(side)).unwrap();
+        }
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        let store = dir.join("store");
+        let state = dir.join("state");
+        std::fs::create_dir_all(state.join("nix/profiles")).unwrap();
+        symlink(store.join("system-old"), dir.join("current-system")).unwrap();
+        symlink(store.join("system-old"), dir.join("system-profile")).unwrap();
+        symlink(
+            store.join("home-old"),
+            state.join("nix/profiles/home-manager"),
+        )
+        .unwrap();
+
+        for (name, contents) in [
+            ("roots-system-old.json", ROOTS_SYSTEM_OLD),
+            ("roots-system-new.json", ROOTS_SYSTEM_NEW),
+            ("roots-home-old.json", ROOTS_HOME_OLD),
+            ("roots-home-new.json", ROOTS_HOME_NEW),
+            ("flake-update.log", FLAKE_UPDATE_LOG),
+            ("dry-run.log", DRY_RUN_LOG),
+            ("diff-system", DIFF_SYSTEM),
+            ("diff-home", DIFF_HOME),
+        ] {
+            std::fs::write(dir.join(name), contents).unwrap();
+        }
+
+        let fill = |script: &str| {
+            script
+                .replace("@D@", &dir.display().to_string())
+                .replace("@STORE@", &store.display().to_string())
+                .replace("@STATE@", &state.display().to_string())
+                .replace("@FLAKE@", &worker.cfg.flake.display().to_string())
+        };
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for (name, script) in [
+            ("nix", NIX),
+            ("run0", RUN0),
+            ("helper", HELPER),
+            ("systemd-run", SYSTEMD_RUN),
+        ] {
+            crate::test_support::write_executable(&bin.join(name), &fill(script));
+        }
+        crate::test_support::write_executable(&store.join("home-new/activate"), &fill(ACTIVATE));
+
+        let saved = STAND_IN_VARS
+            .iter()
+            .map(|var| (*var, std::env::var_os(var)))
+            .collect();
+        for (var, value) in [
+            ("NIXOS_UPDATE_NIX", bin.join("nix")),
+            ("NIXOS_UPDATE_APPLY_HELPER", bin.join("helper")),
+            ("NIXOS_UPDATE_RUN0", bin.join("run0")),
+            ("NIXOS_UPDATE_SYSTEMD_RUN", bin.join("systemd-run")),
+            ("NIXOS_UPDATE_CURRENT_SYSTEM", dir.join("current-system")),
+            ("NIXOS_UPDATE_SYSTEM_PROFILE", dir.join("system-profile")),
+            ("XDG_STATE_HOME", state),
+        ] {
+            std::env::set_var(var, value);
+        }
+        Self {
+            dir,
+            store,
+            saved,
+            _env: env,
+        }
+    }
+
+    /// Create a knob file (see the scripts above for what each does).
+    fn knob(&self, name: &str, contents: &str) {
+        std::fs::write(self.dir.join(name), contents).unwrap();
+    }
+
+    /// Every stand-in call so far, one line each, in order.
+    fn calls(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn count(&self, prefix: &str) -> usize {
+        self.calls()
+            .iter()
+            .filter(|call| call.starts_with(prefix))
+            .count()
+    }
+
+    fn link(&self, name: &str) -> PathBuf {
+        std::fs::canonicalize(self.dir.join(name)).unwrap()
+    }
+
+    fn home_profile(&self) -> PathBuf {
+        self.link("state/nix/profiles/home-manager")
+    }
+
+    fn point(&self, name: &str, target: &str) {
+        let link = self.dir.join(name);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(self.store.join(target), link).unwrap();
+    }
+}
+
+impl Drop for StandIns {
+    fn drop(&mut self) {
+        for (var, value) in &self.saved {
+            match value {
+                Some(value) => std::env::set_var(var, value),
+                None => std::env::remove_var(var),
+            }
+        }
+    }
+}
+
+/// The log without the build's per-record progress, whose exact count
+/// depends on how fast the stand-ins ran against the one-second throttle.
+/// The progress notification's show and close stay in.
+fn quiet(seen: Vec<Seen>) -> Vec<Seen> {
+    seen.into_iter()
+        .filter(|s| !matches!(s, Seen::Progress(_) | Seen::ProgressUpdated(_)))
+        .collect()
+}
+
+fn pending_of(worker: &Worker) -> PendingUpdate {
+    match &worker.state {
+        State::UpdatesAvailable(pending) => pending.clone(),
+        other => panic!("expected a pending update, got {}", state_name(other)),
+    }
+}
+
+fn main_lock(worker: &Worker) -> String {
+    git::blob_at(&worker.cfg.flake, "main", "flake.lock").unwrap()
+}
+
+/// The blob id `UPDATED_LOCK` has, which is what a check records.
+fn updated_lock_hash(worker: &Worker) -> String {
+    let path = worker.cfg.cache_dir.join("updated-lock-probe");
+    std::fs::write(&path, UPDATED_LOCK).unwrap();
+    git::git(
+        &worker.cfg.flake,
+        &["hash-object", "--", path.to_str().unwrap()],
+    )
+    .unwrap()
+}
+
+/// The same daemon after a restart: a fresh worker on the same
+/// configuration, cache and checkout.
+fn restart(worker: &Worker) -> (Worker, Log) {
+    let log = Log::default();
+    let worker = Worker::new(
+        worker.cfg.clone(),
+        Box::new(RecordingNotify(log.clone())),
+        Box::new(RecordingUi(log.clone())),
+        None,
+        Canceller::default(),
+    );
+    (worker, log)
+}
+
+/// A worker that has checked and found the stand-ins' update, unbuilt.
+fn checked(name: &str) -> (Worker, Log, StandIns) {
+    let (mut worker, log, _repo) = fake_worker(name);
+    let s = StandIns::new(&worker);
+    s.knob("update.lock", UPDATED_LOCK);
+    worker.check(Trigger::Manual);
+    assert!(matches!(worker.state, State::UpdatesAvailable(_)));
+    take(&log);
+    (worker, log, s)
+}
+
+/// A worker holding the stand-ins' update, built.
+fn built(name: &str) -> (Worker, Log, StandIns) {
+    let (mut worker, log, s) = checked(name);
+    worker.build(Trigger::Manual);
+    assert!(pending_of(&worker).built());
+    take(&log);
+    (worker, log, s)
+}
+
+/// The sequence of a finished apply: offer withdrawn, banner up and
+/// down, failure cleared, the outcome.
+fn applied(outcome: Seen) -> Vec<Seen> {
+    vec![
+        Seen::ClearPending,
+        Seen::State("Applying"),
+        Seen::Status("Applying updates".into()),
+        Seen::ClearStatus,
+        Seen::ClearFailure,
+        Seen::HasError(false),
+        outcome,
+        Seen::State("Idle"),
+    ]
+}
+
+// Check.
+
+#[test]
+fn a_check_that_moves_nothing_is_up_to_date() {
+    let (mut worker, log, _repo) = fake_worker("e2e-up-to-date");
+    let s = StandIns::new(&worker);
+
+    worker.check(Trigger::Manual);
+
+    assert_eq!(
+        take(&log),
+        vec![
+            Seen::State("Checking"),
+            Seen::Status("Checking for updates".into()),
+            Seen::ClearStatus,
+            Seen::ClearFailure,
+            Seen::HasError(false),
+            Seen::State("UpToDate"),
+            Seen::Info("Up to date".into(), "All flake inputs are current.".into()),
+        ]
+    );
+    assert!(!worker.cfg.state_file().exists());
+    // Evaluation of the old side and the update itself, nothing more:
+    // the up-to-date path never reaches the dry run.
+    assert_eq!(s.count("nix eval"), 2);
+    assert_eq!(s.count("nix build"), 0);
+}
+
+#[test]
+fn a_check_that_moves_the_lock_offers_an_unbuilt_update() {
+    let (mut worker, log, repo) = fake_worker("e2e-updates");
+    let s = StandIns::new(&worker);
+    s.knob("update.lock", UPDATED_LOCK);
+
+    worker.check(Trigger::Manual);
+
+    assert_eq!(
+        take(&log),
+        vec![
+            Seen::State("Checking"),
+            Seen::Status("Checking for updates".into()),
+            Seen::ClearStatus,
+            Seen::ClearFailure,
+            Seen::HasError(false),
+            Seen::UpdatesAvailable { built: false },
+            Seen::State("UpdatesAvailable"),
+        ]
+    );
+    let pending = pending_of(&worker);
+    assert!(!pending.built());
+    assert_eq!(pending.summary.short(), SUMMARY);
+    assert_eq!(pending.main_rev, git::rev_parse(&repo, "main").unwrap());
+    assert_eq!(pending.lock_hash, updated_lock_hash(&worker));
+    assert_eq!(pending.roots.len(), 3);
+    assert_eq!(pending.inputs.len(), 1);
+    assert_eq!(pending.inputs[0].name, "nixpkgs");
+    assert_eq!(pending.plan.map(|p| p.paths), Some(2));
+    // The check never merges anything into `main`.
+    assert_ne!(main_lock(&worker), pending.lock_hash);
+    // Persisted exactly, so a restart finds the same update.
+    assert_eq!(state::load_pending(&worker.cfg.state_file()), Some(pending));
+    // Evaluation only: a dry run, never a real build.
+    assert_eq!(s.count("nix build --dry-run"), 1);
+    assert_eq!(s.count("nix build"), 1);
+}
+
+/// The same main with the same lock is the same update: a manual re-check
+/// says so, and does not offer it again.
+#[test]
+fn a_manual_re_check_of_the_same_update_is_unchanged() {
+    let (mut worker, log, _s) = checked("e2e-unchanged");
+    let before = pending_of(&worker);
+
+    worker.check(Trigger::Manual);
+
+    assert_eq!(
+        take(&log),
+        vec![
+            Seen::State("Checking"),
+            Seen::Status("Checking for updates".into()),
+            Seen::ClearStatus,
+            Seen::ClearFailure,
+            Seen::HasError(false),
+            Seen::Info(
+                "No new changes".into(),
+                format!("The pending update is still current: {SUMMARY} \u{00b7} not built"),
+            ),
+            Seen::State("UpdatesAvailable"),
+        ]
+    );
+    assert_eq!(pending_of(&worker), before);
+}
+
+/// Guards against a re-check that rebuilds the pending update from
+/// scratch: a *built* update survives a scheduled re-check built, with
+/// its out-links, and the scheduled check says nothing at all.
+#[test]
+fn a_scheduled_re_check_leaves_a_built_update_alone_and_silent() {
+    let (mut worker, log, s) = built("e2e-unchanged-built");
+    let before = pending_of(&worker);
+    let dry_runs = s.count("nix build --dry-run");
+
+    worker.check(Trigger::Scheduled);
+
+    assert_eq!(
+        take(&log),
+        vec![
+            Seen::State("Checking"),
+            Seen::ClearStatus,
+            Seen::ClearFailure,
+            Seen::HasError(false),
+            Seen::State("UpdatesAvailable"),
+        ]
+    );
+    assert_eq!(pending_of(&worker), before);
+    assert!(worker.cfg.result_system().exists());
+    assert!(worker.cfg.result_home().exists());
+    assert_eq!(s.count("nix build --dry-run"), dry_runs);
+}
+
+/// A commit on `main` makes the same lock a different update: the
+/// re-check offers it afresh, and the superseded build's out-links go.
+#[test]
+fn a_re_check_after_main_moves_is_a_new_update() {
+    let (mut worker, log, _s) = built("e2e-main-moved-check");
+    let before = pending_of(&worker);
+    std::fs::write(worker.cfg.flake.join("other.txt"), "moved\n").unwrap();
+    commit_all(&worker.cfg.flake, "main moves on");
+
+    worker.check(Trigger::Manual);
+
+    assert_eq!(
+        take(&log),
+        vec![
+            Seen::State("Checking"),
+            Seen::Status("Checking for updates".into()),
+            Seen::ClearStatus,
+            Seen::ClearFailure,
+            Seen::HasError(false),
+            Seen::UpdatesAvailable { built: false },
+            Seen::State("UpdatesAvailable"),
+        ]
+    );
+    let after = pending_of(&worker);
+    assert!(!after.built());
+    assert_ne!(after.main_rev, before.main_rev);
+    assert_eq!(after.lock_hash, before.lock_hash);
+    assert!(!worker.cfg.result_system().exists());
+    assert!(!worker.cfg.result_home().exists());
+}
+
+/// `autoBuild` builds straight after a scheduled check that found
+/// something, with no Build offer it would answer itself and no progress
+/// notification -- only the built update is announced.
+#[test]
+fn a_scheduled_check_under_auto_build_announces_only_the_built_update() {
+    let (mut worker, log, _repo) = fake_worker("e2e-auto-build");
+    worker.cfg.auto_build = true;
+    let s = StandIns::new(&worker);
+    s.knob("update.lock", UPDATED_LOCK);
+
+    worker.check(Trigger::Scheduled);
+
+    assert_eq!(
+        quiet(take(&log)),
+        vec![
+            Seen::State("Checking"),
+            Seen::ClearStatus,
+            Seen::ClearFailure,
+            Seen::HasError(false),
+            Seen::State("UpdatesAvailable"),
+            Seen::ClearPending,
+            Seen::State("Building"),
+            Seen::ClearFailure,
+            Seen::HasError(false),
+            Seen::UpdatesAvailable { built: true },
+            Seen::State("UpdatesAvailable"),
+        ]
+    );
+    assert!(pending_of(&worker).built());
+}
+
+// Blocked.
+
+/// A build on a dirty checkout blocks instead of building, and committing
+/// (here: removing) the change lets the next poll put the update back.
+#[test]
+fn a_build_on_a_dirty_checkout_blocks_until_it_is_clean() {
+    let (mut worker, log, s) = checked("e2e-blocked-build");
+    let dirty = worker.cfg.flake.join("dirty.txt");
+    std::fs::write(&dirty, "x\n").unwrap();
+
+    worker.build(Trigger::Manual);
+
+    let reason = format!("Local changes in {}: dirty.txt", worker.cfg.flake.display());
+    assert_eq!(
+        take(&log),
+        vec![Seen::Blocked(reason), Seen::State("Blocked")]
+    );
+    assert_eq!(s.count("nix build"), 1, "only the check's dry run");
+
+    std::fs::remove_file(&dirty).unwrap();
+    worker.schedule.blocked_poll = Some(Instant::now());
+    worker.tick();
+
+    assert_eq!(
+        take(&log),
+        vec![Seen::State("Idle"), Seen::State("UpdatesAvailable")]
+    );
+    assert!(!pending_of(&worker).built());
+}
+
+// Build.
+
+#[test]
+fn a_build_builds_both_closures_and_offers_the_apply() {
+    let (mut worker, log, s) = checked("e2e-build");
+
+    worker.build(Trigger::Manual);
+
+    let seen = take(&log);
+    assert_eq!(
+        quiet(seen.clone()),
+        vec![
+            Seen::ClearPending,
+            Seen::State("Building"),
+            Seen::ProgressShown(0),
+            Seen::ProgressClosed,
+            Seen::ClearFailure,
+            Seen::HasError(false),
+            Seen::UpdatesAvailable { built: true },
+            Seen::State("UpdatesAvailable"),
+        ]
+    );
+    // The bar never runs backwards and ends at exactly 100 %.
+    let bar: Vec<u8> = seen
+        .iter()
+        .filter_map(|s| match s {
+            Seen::Progress(p) => Some(*p),
+            _ => None,
+        })
+        .collect();
+    assert!(bar.windows(2).all(|w| w[0] <= w[1]), "{bar:?}");
+    assert_eq!(bar.last(), Some(&100));
+
+    let pending = pending_of(&worker);
+    assert_eq!(
+        pending.system_path.as_deref(),
+        Some(s.store.join("system-new").to_str().unwrap())
+    );
+    assert_eq!(
+        pending.home_path.as_deref(),
+        Some(s.store.join("home-new").to_str().unwrap())
+    );
+    assert_eq!(pending.summary.short(), SUMMARY);
+    assert_eq!(pending.packages.len(), 3);
+    assert_eq!(state::load_pending(&worker.cfg.state_file()), Some(pending));
+    // Diffed against what is running, not against each other.
+    let current = s.dir.join("current-system");
+    assert_eq!(
+        s.count(&format!(
+            "nix store diff-closures {} {}",
+            current.display(),
+            s.store.join("system-new").display()
+        )),
+        1
+    );
+    assert_eq!(
+        s.count(&format!(
+            "nix store diff-closures {} {}",
+            s.dir.join("state/nix/profiles/home-manager").display(),
+            s.store.join("home-new").display()
+        )),
+        1
+    );
+}
+
+#[test]
+fn a_cancelled_build_leaves_the_update_pending_and_unbuilt() {
+    let (mut worker, log, s) = checked("e2e-build-cancel");
+    s.knob("build-system.hang", "");
+    let started = s.dir.join("build-started");
+    let canceller = worker.canceller.clone();
+    let done = Arc::new(AtomicBool::new(false));
+    // Cancelled from another thread, as the tray does. Repeated until the
+    // build returns: the stand-in can be running before the worker has
+    // armed the canceller with it, and a cancel then only records the
+    // reason.
+    let tray = {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                if started.exists() {
+                    canceller.cancel(CancelReason::User);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        })
+    };
+    let begun = Instant::now();
+
+    worker.build(Trigger::Manual);
+    done.store(true, Ordering::SeqCst);
+    tray.join().unwrap();
+
+    assert!(begun.elapsed() < Duration::from_secs(20));
+    assert_eq!(
+        quiet(take(&log)),
+        vec![
+            Seen::ClearPending,
+            Seen::State("Building"),
+            Seen::ProgressShown(0),
+            Seen::ProgressClosed,
+            Seen::Info(
+                "Build cancelled".into(),
+                "The update is still pending; build it again when convenient.".into()
+            ),
+            Seen::State("UpdatesAvailable"),
+        ]
+    );
+    assert!(!pending_of(&worker).built());
+    assert!(worker.last_error.is_none());
+    // The system build was interrupted and home was never started.
+    let builds = s
+        .calls()
+        .iter()
+        .filter(|c| c.contains("--out-link"))
+        .count();
+    assert_eq!(builds, 1);
+    assert!(!state::load_pending(&worker.cfg.state_file())
+        .unwrap()
+        .built());
+}
+
+/// A failed build is a failure with a report, but the update stays
+/// pending and unbuilt for the next check to supersede.
+#[test]
+fn a_failed_build_reports_and_leaves_the_update_unbuilt() {
+    let (mut worker, log, s) = checked("e2e-build-fail");
+    s.knob(
+        "build-home.fail",
+        "@nix {\"action\":\"msg\",\"level\":0,\"msg\":\"error: builder for '/nix/store/x-home.drv' failed with exit code 1\"}\n",
+    );
+
+    worker.build(Trigger::Manual);
+
+    assert_eq!(
+        quiet(take(&log)),
+        vec![
+            Seen::ClearPending,
+            Seen::State("Building"),
+            Seen::ProgressShown(0),
+            Seen::ProgressClosed,
+            Seen::HasError(true),
+            Seen::Failure("Build failed".into()),
+            Seen::State("UpdatesAvailable"),
+        ]
+    );
+    assert!(!pending_of(&worker).built());
+    let report = worker.last_error.as_ref().unwrap();
+    assert_eq!(report.operation, Operation::Build);
+    assert!(report.message.contains("builder for"), "{}", report.message);
+    assert!(!state::load_pending(&worker.cfg.state_file())
+        .unwrap()
+        .built());
+}
+
+// Apply.
+
+/// Guards the order of the apply as much as its result: the lock is in
+/// `main` before the home activation starts, because that activation can
+/// restart the daemon.
+#[test]
+fn a_full_apply_switches_merges_then_activates_home() {
+    let (mut worker, log, s) = built("e2e-apply-full");
+    let lock = pending_of(&worker).lock_hash;
+
+    worker.apply(ApplyMode::Full);
+
+    assert_eq!(
+        take(&log),
+        applied(Seen::Info("Update applied".into(), SUMMARY.into()))
+    );
+    assert_eq!(
+        s.count(&format!(
+            "helper switch {}",
+            s.store.join("system-new").display()
+        )),
+        1
+    );
+    assert_eq!(s.link("current-system"), s.store.join("system-new"));
+    assert_eq!(s.link("system-profile"), s.store.join("system-new"));
+    assert_eq!(s.home_profile(), s.store.join("home-new"));
+    assert_eq!(main_lock(&worker), lock);
+    assert_eq!(s.count("activate main-lock=updated"), 1);
+    assert!(!worker.cfg.state_file().exists());
+}
+
+/// The system half alone is a partial apply: nothing is merged, since
+/// home would still be built from the old lock; the update stays pending
+/// and a later home-only apply finishes it without a second switch.
+#[test]
+fn a_system_only_apply_is_partial_and_home_only_finishes_it() {
+    let (mut worker, log, s) = built("e2e-apply-system-then-home");
+    let lock = pending_of(&worker).lock_hash;
+    let main_before = main_lock(&worker);
+
+    worker.apply(ApplyMode::SystemOnly);
+
+    assert_eq!(
+        take(&log),
+        vec![
+            Seen::ClearPending,
+            Seen::State("Applying"),
+            Seen::Status("Applying updates".into()),
+            Seen::ClearStatus,
+            Seen::Info(
+                "Update partially applied".into(),
+                "The system was updated. The home update is still pending.".into()
+            ),
+            Seen::State("UpdatesAvailable"),
+        ]
+    );
+    assert_eq!(s.link("current-system"), s.store.join("system-new"));
+    assert_eq!(s.home_profile(), s.store.join("home-old"));
+    assert_eq!(s.count("systemd-run"), 0);
+    assert_eq!(main_lock(&worker), main_before);
+    assert!(worker.cfg.state_file().exists());
+
+    worker.apply(ApplyMode::HomeOnly);
+
+    assert_eq!(
+        take(&log),
+        applied(Seen::Info("Update applied".into(), SUMMARY.into()))
+    );
+    assert_eq!(s.count("helper"), 1, "the switch is not repeated");
+    assert_eq!(s.home_profile(), s.store.join("home-new"));
+    assert_eq!(main_lock(&worker), lock);
+    assert_eq!(s.count("activate main-lock=updated"), 1);
+    assert!(!worker.cfg.state_file().exists());
+}
+
+/// `boot` sets the profile and leaves the running system alone, which
+/// counts as the OS half being done.
+#[test]
+fn a_home_and_boot_apply_sets_the_profile_but_not_the_running_system() {
+    let (mut worker, log, s) = built("e2e-apply-boot");
+    let lock = pending_of(&worker).lock_hash;
+
+    worker.apply(ApplyMode::HomeAndBoot);
+
+    assert_eq!(
+        take(&log),
+        applied(Seen::Info(
+            "Update applied".into(),
+            format!("{SUMMARY}. The system generation takes effect on the next boot."),
+        ))
+    );
+    assert_eq!(
+        s.count(&format!(
+            "helper boot {}",
+            s.store.join("system-new").display()
+        )),
+        1
+    );
+    assert_eq!(s.link("system-profile"), s.store.join("system-new"));
+    assert_eq!(s.link("current-system"), s.store.join("system-old"));
+    assert_eq!(s.home_profile(), s.store.join("home-new"));
+    assert_eq!(main_lock(&worker), lock);
+}
+
+#[test]
+fn a_home_only_apply_never_escalates_and_merges_nothing() {
+    let (mut worker, log, s) = built("e2e-apply-home");
+    let main_before = main_lock(&worker);
+
+    worker.apply(ApplyMode::HomeOnly);
+
+    assert_eq!(
+        take(&log),
+        vec![
+            Seen::ClearPending,
+            Seen::State("Applying"),
+            Seen::Status("Applying updates".into()),
+            Seen::ClearStatus,
+            Seen::Info(
+                "Update partially applied".into(),
+                "Home was updated. The system update is still pending.".into()
+            ),
+            Seen::State("UpdatesAvailable"),
+        ]
+    );
+    assert_eq!(s.count("run0"), 0);
+    assert_eq!(s.home_profile(), s.store.join("home-new"));
+    assert_eq!(s.link("current-system"), s.store.join("system-old"));
+    assert_eq!(main_lock(&worker), main_before);
+    assert!(worker.cfg.state_file().exists());
+}
+
+/// Exit status 4 is a finished switch with failed units. Guards against
+/// the wrong fix of treating every non-zero status as a failure, which
+/// left the new system running with the lock unmerged and home stale.
+#[test]
+fn a_switch_that_exits_4_is_applied_with_a_caveat() {
+    let (mut worker, log, s) = built("e2e-apply-status-4");
+    let lock = pending_of(&worker).lock_hash;
+    s.knob(
+        "helper.units-failed",
+        "activating the configuration...\n\
+             warning: the following units failed: fwupd-refresh.service\n",
+    );
+
+    worker.apply(ApplyMode::Full);
+
+    assert_eq!(
+        take(&log),
+        applied(Seen::Error(
+            "Update applied with a caveat".into(),
+            "The system was activated, but these units failed during the switch: \
+                 fwupd-refresh.service. Check them with `systemctl --failed`."
+                .into(),
+        ))
+    );
+    assert_eq!(main_lock(&worker), lock);
+    assert_eq!(s.home_profile(), s.store.join("home-new"));
+    assert!(worker.last_error.is_none());
+    assert!(!worker.cfg.state_file().exists());
+}
+
+/// And the other side of that line: any other status is a failure, with
+/// a report, nothing merged and home left alone.
+#[test]
+fn a_failed_switch_is_a_retryable_failure() {
+    let (mut worker, log, s) = built("e2e-apply-switch-fail");
+    let main_before = main_lock(&worker);
+    s.knob("helper.fail", "error: the switch failed\n");
+
+    worker.apply(ApplyMode::Full);
+
+    assert_eq!(
+        take(&log),
+        vec![
+            Seen::ClearPending,
+            Seen::State("Applying"),
+            Seen::Status("Applying updates".into()),
+            Seen::ClearStatus,
+            Seen::HasError(true),
+            Seen::Failure("Apply failed".into()),
+            Seen::State("UpdatesAvailable"),
+        ]
+    );
+    let report = worker.last_error.as_ref().unwrap();
+    assert_eq!(report.operation, Operation::Apply(ApplyMode::Full));
+    assert!(report.message.contains("the switch failed"));
+    assert_eq!(s.count("systemd-run"), 0);
+    assert_eq!(main_lock(&worker), main_before);
+    assert!(worker.cfg.state_file().exists());
+}
+
+/// A dismissed polkit dialog is not a failure: nothing changed, nothing
+/// is reported, and the update is still there to apply.
+#[test]
+fn a_declined_authentication_cancels_the_apply() {
+    let (mut worker, log, s) = built("e2e-apply-declined");
+    let main_before = main_lock(&worker);
+    s.knob("run0.declined", "");
+
+    worker.apply(ApplyMode::Full);
+
+    assert_eq!(
+        take(&log),
+        vec![
+            Seen::ClearPending,
+            Seen::State("Applying"),
+            Seen::Status("Applying updates".into()),
+            Seen::ClearStatus,
+            Seen::Info(
+                "Apply cancelled".into(),
+                "Authentication was declined; nothing was changed.".into()
+            ),
+            Seen::State("UpdatesAvailable"),
+        ]
+    );
+    assert_eq!(s.count("helper"), 0);
+    assert_eq!(s.count("systemd-run"), 0);
+    assert_eq!(s.link("current-system"), s.store.join("system-old"));
+    assert_eq!(s.home_profile(), s.store.join("home-old"));
+    assert_eq!(main_lock(&worker), main_before);
+    assert!(worker.last_error.is_none());
+    assert!(pending_of(&worker).built());
+}
+
+/// `main` moving under a running apply stops the merge, not the apply:
+/// the switch is done, home is activated, and the unmerged lock is the
+/// caveat.
+#[test]
+fn a_failed_lock_merge_is_a_caveat_on_a_finished_apply() {
+    let (mut worker, log, s) = built("e2e-apply-merge-fail");
+    let lock = pending_of(&worker).lock_hash;
+    s.knob("helper.moves-main", "");
+
+    worker.apply(ApplyMode::Full);
+
+    let seen = take(&log);
+    let Some(Seen::Error(summary, body)) = seen.get(6) else {
+        panic!("expected the caveat in {seen:?}");
+    };
+    assert_eq!(summary, "Update applied with a caveat");
+    assert!(body.contains("main moved during the apply"), "{body}");
+    assert!(
+        body.contains("Merge branch 'nixos-update' manually."),
+        "{body}"
+    );
+    assert_eq!(seen, applied(seen[6].clone()));
+    assert_ne!(main_lock(&worker), lock);
+    assert_eq!(s.home_profile(), s.store.join("home-new"));
+    assert!(!worker.cfg.state_file().exists());
+}
+
+/// A built update whose `main` moved is refused before anything is
+/// escalated.
+#[test]
+fn applying_after_main_moves_is_refused_as_stale() {
+    let (mut worker, log, s) = built("e2e-apply-stale");
+    std::fs::write(worker.cfg.flake.join("other.txt"), "moved\n").unwrap();
+    commit_all(&worker.cfg.flake, "main moves on");
+
+    worker.apply(ApplyMode::Full);
+
+    assert_eq!(
+        take(&log),
+        vec![
+            Seen::ClearPending,
+            Seen::State("Applying"),
+            Seen::Status("Applying updates".into()),
+            Seen::ClearStatus,
+            Seen::Error(
+                "Update no longer applies".into(),
+                "main moved since the last check; run Check for updates again.".into()
+            ),
+            Seen::State("Idle"),
+        ]
+    );
+    assert_eq!(s.count("run0"), 0);
+    assert_eq!(s.count("systemd-run"), 0);
+    assert!(!worker.cfg.state_file().exists());
+}
+
+// Restore.
+
+#[test]
+fn a_built_update_is_restored_built_after_a_restart() {
+    let (worker, _log, _s) = built("e2e-restore-built");
+    let before = pending_of(&worker);
+    let (mut worker, log) = restart(&worker);
+
+    worker.restore();
+
+    assert_eq!(take(&log), vec![Seen::State("UpdatesAvailable")]);
+    assert_eq!(pending_of(&worker), before);
+}
+
+/// The previous daemon was stopped by the very activation it started, so
+/// it never said the update was applied; the new one does. Checked before
+/// `main_rev`, which the merge legitimately moved -- moved here by hand.
+#[test]
+fn an_update_applied_before_a_restart_is_reported_once() {
+    let (worker, _log, s) = built("e2e-restore-applied");
+    s.point("current-system", "system-new");
+    s.point("system-profile", "system-new");
+    s.point("state/nix/profiles/home-manager", "home-new");
+    std::fs::write(worker.cfg.flake.join("other.txt"), "merged\n").unwrap();
+    commit_all(&worker.cfg.flake, "the merge moved main");
+    let (mut worker, log) = restart(&worker);
+
+    worker.restore();
+
+    assert_eq!(
+        take(&log),
+        vec![Seen::Info("Update applied".into(), SUMMARY.into())]
+    );
+    assert!(matches!(worker.state, State::Idle));
+    assert!(!worker.cfg.state_file().exists());
+}
+
+/// A built update whose out-link is gone describes nothing applyable.
+#[test]
+fn a_built_update_without_its_out_links_is_discarded_on_restore() {
+    let (worker, _log, _s) = built("e2e-restore-stale");
+    std::fs::remove_file(worker.cfg.result_home()).unwrap();
+    let (mut worker, log) = restart(&worker);
+
+    worker.restore();
+
+    assert_eq!(take(&log), Vec::<Seen>::new());
+    assert!(matches!(worker.state, State::Idle));
+    assert!(!worker.cfg.state_file().exists());
+}
