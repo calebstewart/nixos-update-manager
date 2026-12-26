@@ -1274,3 +1274,30 @@ fn a_built_update_without_its_out_links_is_discarded_on_restore() {
     assert!(matches!(worker.state, State::Idle));
     assert!(!worker.cfg.state_file().exists());
 }
+
+/// Under autoBuild the announcement is the build's, so a build that never
+/// finished leaves an update nobody was told about; quiet movement on top of
+/// it must not inherit its inputs as "announced".
+#[test]
+fn quiet_movement_on_top_of_an_unannounced_auto_build_update_still_notifies() {
+    let (mut worker, log, s) = quiet_worker("e2e-quiet-unannounced", FLAKE_UPDATE_LOG);
+    worker.cfg.auto_build = true;
+    s.knob(
+        "build-home.fail",
+        "@nix {\"action\":\"msg\",\"level\":0,\"msg\":\"error: builder for '/nix/store/x-home.drv' failed with exit code 1\"}\n",
+    );
+
+    worker.check(Trigger::Scheduled);
+    let first = quiet(take(&log));
+    assert!(first.contains(&Seen::Failure("Build failed".into())));
+    assert!(!pending_of(&worker).built());
+
+    std::fs::remove_file(s.dir.join("build-home.fail")).unwrap();
+    s.knob("update.lock", "updated-again\n");
+    s.knob("flake-update.log", &mixed_log());
+    worker.check(Trigger::Scheduled);
+
+    let second = quiet(take(&log));
+    assert!(second.contains(&Seen::UpdatesAvailable { built: true }));
+    assert!(pending_of(&worker).built());
+}

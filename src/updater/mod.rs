@@ -626,8 +626,15 @@ impl Worker {
                 // #9: a scheduled check that moved only quiet inputs (on top of
                 // what the pending update already announced) updates the tray
                 // and says nothing; a manual one always reports.
-                let quiet = !manual
-                    && quiet_update(&self.cfg.quiet_inputs, &pending.inputs, previous.as_ref());
+                // Under autoBuild nothing is announced at check time, only when
+                // the build finishes; an unbuilt previous update (failed,
+                // quit or killed build) was therefore never offered, so it
+                // vouches for nothing.
+                let announced = previous
+                    .as_ref()
+                    .filter(|p| !self.cfg.auto_build || p.built());
+                let quiet =
+                    !manual && quiet_update(&self.cfg.quiet_inputs, &pending.inputs, announced);
                 // New by construction -- `Unchanged` caught the same update --
                 // so a scheduled check notifies too, quiet updates aside. Not
                 // under `autoBuild`, though: its one action is Build, and the
