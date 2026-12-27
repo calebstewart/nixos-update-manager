@@ -4,6 +4,7 @@ mod icons;
 mod notify;
 mod review;
 mod state;
+mod strata;
 #[cfg(test)]
 mod test_support;
 mod tray;
@@ -78,20 +79,45 @@ fn main() -> Result<()> {
 
     let canceller = cancel::Canceller::default();
 
-    let tray_service = ksni::TrayService::new(tray::UpdateTray::new(
-        tx.clone(),
-        icons.clone(),
-        canceller.clone(),
-        troubleshoot_available,
-        review_dialog.is_some(),
-    ));
-    let tray = tray_service.handle();
-    tray_service.spawn();
+    // The tray item, now or -- on Strata -- whenever the tile cannot stand in
+    // for it. Each call starts a fresh StatusNotifierItem.
+    let start_tray = {
+        let tx = tx.clone();
+        let icons = icons.clone();
+        let canceller = canceller.clone();
+        let review_available = review_dialog.is_some();
+        move || {
+            let service = ksni::TrayService::new(tray::UpdateTray::new(
+                tx.clone(),
+                icons.clone(),
+                canceller.clone(),
+                troubleshoot_available,
+                review_available,
+            ));
+            let handle = service.handle();
+            service.spawn();
+            handle
+        }
+    };
+    let frontend: Box<dyn ui::Ui> = if cfg.frontend.is_strata() {
+        log::info!(
+            "frontend: Strata tile {}/{}",
+            strata::APP_ID,
+            strata::TILE_ID
+        );
+        Box::new(strata::spawn(
+            tx.clone(),
+            canceller.clone(),
+            strata::View::new(troubleshoot_available, review_dialog.is_some()),
+            Box::new(start_tray),
+        ))
+    } else {
+        Box::new(start_tray())
+    };
 
     let notifier = notify::Notifier::new(tx.clone(), icons);
     let reviewer = review_dialog.map(|dialog| review::Reviewer::new(tx, dialog));
-    let mut worker =
-        updater::Worker::new(cfg, Box::new(notifier), Box::new(tray), reviewer, canceller);
+    let mut worker = updater::Worker::new(cfg, Box::new(notifier), frontend, reviewer, canceller);
     worker.restore();
 
     // The timeout is the worker's own schedule: the periodic check, if one is

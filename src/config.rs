@@ -110,6 +110,35 @@ pub struct Args {
         value_delimiter = ','
     )]
     quiet_input: Vec<String>,
+
+    /// Where the daemon shows itself: a StatusNotifierItem in the tray, or a
+    /// tile in Strata's overlay. The Strata tile falls back to the tray item
+    /// when it is denied or Strata is not running.
+    #[arg(
+        long,
+        env = "NIXOS_UPDATE_FRONTEND",
+        value_enum,
+        default_value_t = Frontend::Tray
+    )]
+    frontend: Frontend,
+}
+
+/// The daemon's UI. Notifications are the same on both; what differs is the
+/// persistent surface the user acts from.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Frontend {
+    /// A StatusNotifierItem with a contextual menu (`tray.rs`).
+    Tray,
+    /// One tile in Strata's overlay (`strata.rs`).
+    Strata,
+}
+
+impl Frontend {
+    /// For code that words things differently on Strata -- a notification
+    /// pointing at the tile rather than the tray, say.
+    pub fn is_strata(self) -> bool {
+        self == Frontend::Strata
+    }
 }
 
 /// The quiet-input names as given, cleaned: surrounding whitespace and a
@@ -190,6 +219,7 @@ pub struct Config {
     pub remote: Option<String>,
     /// Push the main branch to `remote` after an apply merges the update.
     pub auto_push: bool,
+    pub frontend: Frontend,
 }
 
 /// Find the review dialog next to our own executable.
@@ -301,6 +331,7 @@ impl Args {
             quiet_inputs: quiet_inputs(self.quiet_input),
             remote,
             auto_push: self.auto_push,
+            frontend: self.frontend,
         })
     }
 }
@@ -656,6 +687,28 @@ mod tests {
         let cfg = cfg.unwrap();
         assert_eq!(cfg.remote.as_deref(), Some("upstream"));
         assert!(cfg.auto_push);
+    }
+
+    /// The tray stays the default; the Strata tile is asked for by flag or
+    /// by the unit's environment.
+    #[test]
+    fn the_frontend_defaults_to_the_tray_and_reads_the_environment() {
+        let _guard = crate::test_support::env_lock();
+        assert_eq!(resolved(&[]).unwrap().frontend, Frontend::Tray);
+        let cfg = resolved(&["--frontend", "strata"]).unwrap();
+        assert!(cfg.frontend.is_strata());
+        assert!(Args::try_parse_from([
+            "nixos-update-manager",
+            "--flake",
+            "/x",
+            "--frontend",
+            "qt"
+        ])
+        .is_err());
+        std::env::set_var("NIXOS_UPDATE_FRONTEND", "strata");
+        let from_env = resolved(&[]);
+        std::env::remove_var("NIXOS_UPDATE_FRONTEND");
+        assert_eq!(from_env.unwrap().frontend, Frontend::Strata);
     }
 
     /// There is no sensible default for the checkout, so the daemon refuses

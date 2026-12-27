@@ -2604,6 +2604,7 @@ mod tests {
             quiet_inputs: Vec::new(),
             remote: Some("origin".into()),
             auto_push: false,
+            frontend: crate::config::Frontend::Tray,
         };
         std::fs::create_dir_all(&cfg.cache_dir).unwrap();
         let log = Log::default();
