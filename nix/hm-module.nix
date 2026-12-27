@@ -259,6 +259,21 @@ in
 
     home.packages = [ cfg.package ];
 
+    # A hidden entry, so notification servers and Strata can name and group the
+    # daemon's notifications ("desktop-entry" hint) and offer per-app rules. It
+    # lives here rather than in the package because the icon is the icons
+    # package's, and putting that store path in the package would make a
+    # palette change recompile the crate. `Icon=` is an absolute path, never a
+    # theme name.
+    xdg.dataFile."applications/art.calebstew.NixOSUpdateManager.desktop".text = ''
+      [Desktop Entry]
+      Type=Application
+      Name=NixOS Updates
+      NoDisplay=true
+      Exec=${lib.getExe cfg.package}
+      Icon=${cfg.iconPackage}/share/icons/hicolor/64x64/status/nixos-update-idle.png
+    '';
+
     systemd.user.services.nixos-update-manager = {
       Unit = {
         Description = "NixOS update-manager tray daemon";
