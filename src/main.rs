@@ -67,7 +67,14 @@ fn main() -> Result<()> {
     // dead weight, so the tray leaves them out entirely.
     let troubleshoot_available = cfg.terminal.is_some();
     if !troubleshoot_available {
-        log::warn!("no terminal configured; troubleshooting entries are disabled");
+        log::warn!(
+            "no terminal configured; the tray's troubleshooting entries are disabled{}",
+            if cfg.frontend.is_strata() {
+                " and the tile has no failure report row"
+            } else {
+                ""
+            }
+        );
     }
 
     // Same reasoning as the troubleshooting entries: with no dialog to open,
