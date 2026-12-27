@@ -1334,6 +1334,81 @@ fn a_built_update_without_its_out_links_is_discarded_on_restore() {
     assert!(!worker.cfg.state_file().exists());
 }
 
+/// A check that fails after `ensure_worktree` has reset the worktree leaves
+/// the out-links but not the lock they were built from. Restored, that is
+/// stale: applying it would switch the system with nothing to merge.
+#[test]
+fn a_built_update_whose_lock_was_reset_by_a_failed_check_is_discarded_on_restore() {
+    let (mut worker, log, s) = built("e2e-restore-lock-reset");
+    s.knob("update.fail", "error: cannot fetch input\n");
+    worker.check(Trigger::Manual);
+    assert!(worker.last_error.is_some(), "the check should have failed");
+    take(&log);
+    let (mut worker, log) = restart(&worker);
+
+    worker.restore();
+
+    assert_eq!(take(&log), Vec::<Seen>::new());
+    assert!(matches!(worker.state, State::Idle));
+    assert!(!worker.cfg.state_file().exists());
+    worker.apply(ApplyMode::Full);
+    assert_eq!(s.count("run0"), 0);
+    assert_eq!(s.count("helper"), 0);
+}
+
+/// The same, one step earlier: the daemon was not restarted, so the apply
+/// itself has to notice that the lock it would merge is gone.
+#[test]
+fn applying_a_built_update_whose_lock_was_reset_is_refused_before_the_helper() {
+    let (mut worker, log, s) = built("e2e-apply-lock-reset");
+    git::git(
+        &worker.cfg.worktree(),
+        &["reset", "--hard", "-q", &worker.cfg.main_branch],
+    )
+    .unwrap();
+    assert_eq!(
+        git::hash_object(&worker.cfg.worktree(), "flake.lock").unwrap(),
+        git::hash_object(&worker.cfg.flake, "flake.lock").unwrap()
+    );
+
+    worker.apply(ApplyMode::Full);
+
+    assert_eq!(
+        take(&log),
+        vec![
+            Seen::ClearPending,
+            Seen::State("Applying"),
+            Seen::Status("Applying updates".into()),
+            Seen::ClearStatus,
+            Seen::Error(
+                "Update no longer applies".into(),
+                "The checked lock file is gone from the worktree; run Check for updates again."
+                    .into()
+            ),
+            Seen::State("Idle"),
+        ]
+    );
+    assert_eq!(s.count("run0"), 0);
+    assert_eq!(s.count("helper"), 0);
+    assert_eq!(s.count("systemd-run"), 0);
+}
+
+/// `main` moving past `main_rev` while the daemon was down makes the
+/// persisted update stale, whatever the out-links still say.
+#[test]
+fn a_built_update_is_discarded_on_restore_when_main_moved() {
+    let (worker, _log, _s) = built("e2e-restore-main-moved");
+    std::fs::write(worker.cfg.flake.join("other.txt"), "moved\n").unwrap();
+    commit_all(&worker.cfg.flake, "main moves on");
+    let (mut worker, log) = restart(&worker);
+
+    worker.restore();
+
+    assert_eq!(take(&log), Vec::<Seen>::new());
+    assert!(matches!(worker.state, State::Idle));
+    assert!(!worker.cfg.state_file().exists());
+}
+
 /// Under autoBuild the announcement is the build's, so a build that never
 /// finished leaves an update nobody was told about; quiet movement on top of
 /// it must not inherit its inputs as "announced".
