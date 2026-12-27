@@ -371,6 +371,8 @@ mod tests {
             review_dialog: None,
             check_interval: None,
             auto_build: false,
+            remote: None,
+            auto_push: false,
             quiet_inputs: Vec::new(),
         }
     }

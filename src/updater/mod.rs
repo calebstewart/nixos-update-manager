@@ -609,6 +609,7 @@ impl Worker {
                 let worktree = self.cfg.worktree();
                 worktree.join("flake.lock").is_file()
                     && git::hash_object(&worktree, "flake.lock")? == p.lock_hash
+                    && worktree_on_adopted(&worktree, p)?
             }
         };
         Ok(if pending {
@@ -794,13 +795,21 @@ impl Worker {
 
     /// Write a pending update's lock back into the worktree after `do_check`
     /// reset it onto `main`. True only when the worktree is again exactly what
-    /// the update was checked as: `main` and the worktree both at `main_rev`,
-    /// and `flake.lock` hashing to `lock_hash`.
+    /// the update was checked as: `main` at `main_rev`, the worktree there too
+    /// (or, for an adopted update, back on the adopted commit), and
+    /// `flake.lock` hashing to `lock_hash`.
     fn restore_worktree_lock(&self, pending: &PendingUpdate, lock: &[u8]) -> Result<bool> {
         let worktree = self.cfg.worktree();
         if git::rev_parse(&self.cfg.flake, &git::branch_ref(&self.cfg.main_branch))?
             != pending.main_rev
-            || git::rev_parse(&worktree, "HEAD")? != pending.main_rev
+        {
+            return Ok(false);
+        }
+        if let Some(rev) = &pending.adopted {
+            git::reset_worktree(&worktree, rev)?;
+        }
+        if git::rev_parse(&worktree, "HEAD")?
+            != *pending.adopted.as_ref().unwrap_or(&pending.main_rev)
         {
             return Ok(false);
         }
@@ -819,40 +828,74 @@ impl Worker {
     /// on a schedule, and it yields the numbers -- installed packages that
     /// change, paths to fetch, derivations to build -- the decision to build
     /// is made on.
+    ///
+    /// The remote comes first (#8): when its main branch fast-forwards from
+    /// ours, that commit is the update, lock and all, and no `nix flake
+    /// update` runs. Only when it has nothing new does the check bump the
+    /// lock itself -- so several hosts on one repository adopt one lock
+    /// instead of each committing its own and diverging.
     fn do_check(&self, previous: Option<&PendingUpdate>) -> Result<CheckOutcome> {
         let flake = &self.cfg.flake;
         let worktree = self.cfg.worktree();
 
         let main_rev = git::rev_parse(flake, &git::branch_ref(&self.cfg.main_branch))?;
+        let adopted = self.remote_update(&main_rev);
         git::ensure_worktree(flake, &worktree, &self.cfg.branch, &self.cfg.main_branch)?;
+
+        // An adopted update is identified by its commit, which is known
+        // before anything is evaluated.
+        if let Some(rev) = &adopted {
+            let lock_hash = git::blob_at(flake, rev, "flake.lock")?;
+            if previous.is_some_and(|p| same_update(p, &main_rev, &lock_hash, Some(rev))) {
+                git::reset_worktree(&worktree, rev)?;
+                return Ok(CheckOutcome::Unchanged);
+            }
+        }
 
         // The old side first, while the worktree still sits at main.
         let old_system = nix::eval_roots(&self.cfg.system_roots_installable())?;
         let old_home = nix::eval_roots(&self.cfg.home_roots_installable())?;
 
-        let update_log = nix::flake_update(&worktree)?;
-        if !git::lock_changed(&worktree)? {
-            return Ok(CheckOutcome::UpToDate);
-        }
-
-        // The same main with the same lock is the same update. Leaving it
-        // alone is what keeps a re-check from throwing away a finished build,
-        // and what lets a scheduled check stay silent.
-        let lock_hash = git::hash_object(&worktree, "flake.lock")?;
-        if let Some(previous) = previous {
-            if previous.main_rev == main_rev && previous.lock_hash == lock_hash {
-                return Ok(CheckOutcome::Unchanged);
+        let (lock_hash, inputs, baseline) = match &adopted {
+            Some(rev) => {
+                // The worktree is `main` at its own lock right now, which is
+                // exactly what the baseline is; no lock to set aside.
+                let baseline = self.eval_main_baseline();
+                git::reset_worktree(&worktree, rev)?;
+                // No `nix flake update`, so no log of the inputs it moved:
+                // the list is decoration, and empty is what a format change
+                // would give too.
+                (
+                    git::hash_object(&worktree, "flake.lock")?,
+                    Vec::new(),
+                    baseline,
+                )
             }
-        }
+            None => {
+                let update_log = nix::flake_update(&worktree)?;
+                if !git::lock_changed(&worktree)? {
+                    return Ok(CheckOutcome::UpToDate);
+                }
 
-        // Parsed only past the up-to-date return, so the no-op path stays free.
-        // `ensure_worktree` hard-resets onto main every check, so this log is
-        // always the complete main→new diff even on a re-check.
-        let inputs = inputs::parse(&update_log);
+                // The same main with the same lock is the same update. Leaving it
+                // alone is what keeps a re-check from throwing away a finished build,
+                // and what lets a scheduled check stay silent.
+                let lock_hash = git::hash_object(&worktree, "flake.lock")?;
+                if previous.is_some_and(|p| same_update(p, &main_rev, &lock_hash, None)) {
+                    return Ok(CheckOutcome::Unchanged);
+                }
 
-        // Also past it, for the same reason: two more toplevel evaluations
-        // are not worth spending on a check that found nothing.
-        let baseline = self.eval_baseline(&worktree, &lock_hash)?;
+                // Parsed only past the up-to-date return, so the no-op path stays free.
+                // `ensure_worktree` hard-resets onto main every check, so this log is
+                // always the complete main→new diff even on a re-check.
+                let inputs = inputs::parse(&update_log);
+
+                // Also past it, for the same reason: two more toplevel evaluations
+                // are not worth spending on a check that found nothing.
+                let baseline = self.eval_baseline(&worktree, &lock_hash)?;
+                (lock_hash, inputs, baseline)
+            }
+        };
 
         let new_system = nix::eval_roots(&self.cfg.system_roots_installable())?;
         let new_home = nix::eval_roots(&self.cfg.home_roots_installable())?;
@@ -892,8 +935,85 @@ impl Worker {
                 roots: all_roots,
                 plan: Some(plan),
                 baseline,
+                adopted,
             },
         )))
+    }
+
+    /// The remote commit to adopt as the update, if there is one: the
+    /// remote's main branch, when it is ahead of ours and fast-forwards from
+    /// it. Never an error -- a remote that is missing, unreachable or
+    /// diverged leaves the check local, with a line in the journal.
+    ///
+    /// A failed fetch still consults the remote-tracking ref from the last
+    /// one that worked: those commits are already here, and adopting them is
+    /// still adopting what the remote had rather than minting a second lock.
+    fn remote_update(&self, main_rev: &str) -> Option<String> {
+        let remote = self.cfg.remote.as_deref()?;
+        let flake = &self.cfg.flake;
+        let main = &self.cfg.main_branch;
+        match git::has_remote(flake, remote) {
+            Ok(true) => {}
+            Ok(false) => {
+                log::info!("the checkout has no remote '{remote}'; checking locally");
+                return None;
+            }
+            Err(err) => {
+                log::warn!("could not list the checkout's remotes; checking locally: {err:#}");
+                return None;
+            }
+        }
+        if let Err(err) = git::fetch_branch(flake, remote, main) {
+            log::warn!(
+                "could not fetch {main} from {remote}; going by what was last fetched: {err:#}"
+            );
+        }
+        let Ok(remote_rev) = git::rev_parse(flake, &git::remote_branch_ref(remote, main)) else {
+            log::info!("{remote} has no {main} that was ever fetched; checking locally");
+            return None;
+        };
+        let relation = git::is_ancestor(flake, main_rev, &remote_rev)
+            .and_then(|behind| Ok((behind, git::is_ancestor(flake, &remote_rev, main_rev)?)));
+        match relation {
+            // Equal, or ours is ahead: nothing new over there.
+            Ok((_, true)) => None,
+            Ok((true, false)) => {
+                log::info!("{remote}/{main} is ahead at {remote_rev}; adopting it as the update");
+                Some(remote_rev)
+            }
+            Ok((false, false)) => {
+                log::warn!(
+                    "{main} and {remote}/{main} have diverged; checking locally. Reconcile \
+                     them by hand to share one lock again."
+                );
+                None
+            }
+            Err(err) => {
+                log::warn!(
+                    "could not compare {main} with {remote}/{main}; checking locally: {err:#}"
+                );
+                None
+            }
+        }
+    }
+
+    /// What `main` builds, evaluated from the worktree as it stands. `None`
+    /// (logged) when it does not evaluate.
+    fn eval_main_baseline(&self) -> Option<Baseline> {
+        let baseline = nix::eval_out_path(&self.cfg.system_installable()).and_then(|system| {
+            Ok(Baseline {
+                system,
+                home: nix::eval_out_path(&self.cfg.home_installable())?,
+                differs: Vec::new(),
+            })
+        });
+        match baseline {
+            Ok(baseline) => Some(baseline),
+            Err(err) => {
+                log::warn!("could not evaluate the baseline: {err:#}");
+                None
+            }
+        }
     }
 
     /// Evaluate what `main` builds at its own lock, with the bumped lock put
@@ -907,24 +1027,12 @@ impl Worker {
         let lock = worktree.join("flake.lock");
         let bumped = std::fs::read(&lock).context("reading the updated flake.lock")?;
         git::git(worktree, &["checkout", "--", "flake.lock"])?;
-        let baseline = nix::eval_out_path(&self.cfg.system_installable()).and_then(|system| {
-            Ok(Baseline {
-                system,
-                home: nix::eval_out_path(&self.cfg.home_installable())?,
-                differs: Vec::new(),
-            })
-        });
+        let baseline = self.eval_main_baseline();
         std::fs::write(&lock, bumped).context("restoring the updated flake.lock")?;
         if git::hash_object(worktree, "flake.lock")? != lock_hash {
             bail!("the updated flake.lock did not survive the baseline evaluation");
         }
-        match baseline {
-            Ok(baseline) => Ok(Some(baseline)),
-            Err(err) => {
-                log::warn!("could not evaluate the baseline: {err:#}");
-                Ok(None)
-            }
-        }
+        Ok(baseline)
     }
 
     /// Build the pending update: download and build both closures, with
@@ -1019,6 +1127,7 @@ impl Worker {
         }
         if !worktree.join("flake.lock").is_file()
             || git::hash_object(&worktree, "flake.lock")? != p.lock_hash
+            || !worktree_on_adopted(&worktree, p)?
         {
             return Ok(BuildOutcome::Stale {
                 message:
@@ -1110,6 +1219,7 @@ impl Worker {
             roots: p.roots.clone(),
             plan: Some(plan),
             baseline: p.baseline.clone(),
+            adopted: p.adopted.clone(),
         })))
     }
 
@@ -1323,6 +1433,10 @@ impl Worker {
         // or about to be — and *before* home activation, because the new home
         // generation contains a new daemon binary, so activating it can
         // restart this very service, and the merge must not be lost.
+        //
+        // The push goes with the merge, ahead of home activation for the same
+        // reason. An adopted update came from the remote, so there is nothing
+        // of ours to push.
         if os_done && (home_done || mode.includes_home()) {
             if let Err(err) = self.merge_back(p) {
                 caveats.push(format!(
@@ -1330,6 +1444,20 @@ impl Worker {
                      {} ({err:#}). Merge branch '{}' manually.",
                     self.cfg.main_branch, self.cfg.branch
                 ));
+            } else if let Some(remote) = self.cfg.remote.as_deref().filter(|_| self.cfg.auto_push) {
+                if p.adopted.is_none() {
+                    if let Err(err) =
+                        git::push_branch(&self.cfg.flake, remote, &self.cfg.main_branch)
+                    {
+                        log::warn!("push failed: {err:#}");
+                        caveats.push(format!(
+                            "The update was applied and merged, but {main} could not be pushed \
+                             to {remote} ({err:#}). Push it by hand; other hosts will not see \
+                             this lock until then.",
+                            main = self.cfg.main_branch
+                        ));
+                    }
+                }
             }
         }
 
@@ -1463,13 +1591,30 @@ impl Worker {
 /// Does `worktree` hold the lock of update `p`? See
 /// [`Worker::worktree_has_update_lock`].
 fn worktree_has_update_lock(flake: &Path, worktree: &Path, p: &PendingUpdate) -> Result<bool> {
-    if !worktree.join("flake.lock").is_file() {
+    if !worktree.join("flake.lock").is_file() || !worktree_on_adopted(worktree, p)? {
         return Ok(false);
     }
     let actual = git::hash_object(worktree, "flake.lock")?;
     is_update_lock(&actual, &p.lock_hash, || {
         git::blob_at(flake, &p.main_rev, "flake.lock")
     })
+}
+
+/// Is the worktree's branch still on `p`'s adopted commit? Trivially true for
+/// an update the check made itself. The lock alone cannot say: a remote
+/// commit that changed only the configuration carries `main`'s own lock, so
+/// a worktree reset onto `main` would pass for it.
+fn worktree_on_adopted(worktree: &Path, p: &PendingUpdate) -> Result<bool> {
+    match &p.adopted {
+        Some(rev) => Ok(git::rev_parse(worktree, "HEAD")? == *rev),
+        None => Ok(true),
+    }
+}
+
+/// Is `p` the update a check just found -- the same `main`, the same lock and
+/// the same adopted commit, if any?
+fn same_update(p: &PendingUpdate, main_rev: &str, lock_hash: &str, adopted: Option<&str>) -> bool {
+    p.main_rev == main_rev && p.lock_hash == lock_hash && p.adopted.as_deref() == adopted
 }
 
 /// How what is running relates to an update's [`Baseline`].
@@ -1521,7 +1666,9 @@ fn apply_refusal(
     ))
 }
 
-/// Commit the update's lock on `branch` and fast-forward `main` to it.
+/// Commit the update's lock on `branch` and fast-forward `main` to it. An
+/// adopted update's lock is already committed: `main` is fast-forwarded to
+/// the adopted commit.
 fn merge_lock(
     flake: &Path,
     worktree: &Path,
@@ -1529,6 +1676,16 @@ fn merge_lock(
     main: &str,
     p: &PendingUpdate,
 ) -> Result<()> {
+    // An adopted update is a commit, not a lock: the branch must still be on
+    // it, or what would land on main is something else.
+    if let Some(rev) = &p.adopted {
+        if git::rev_parse(flake, branch)? != *rev {
+            bail!(
+                "branch '{branch}' is no longer on the adopted commit {rev} (the worktree was \
+                 reset by a later check); nothing was merged"
+            );
+        }
+    }
     if git::lock_changed(worktree)? {
         git::commit_lock(worktree)?;
     }
@@ -1883,6 +2040,7 @@ mod tests {
             roots: Vec::new(),
             plan: None,
             baseline: None,
+            adopted: None,
         }
     }
 
@@ -2052,6 +2210,7 @@ mod tests {
             roots: Vec::new(),
             plan: None,
             baseline: None,
+            adopted: None,
         };
         (repo, wt, p)
     }
@@ -2140,6 +2299,43 @@ mod tests {
         std::fs::write(wt.join("flake.lock"), "other\n").unwrap();
         commit_all(&wt, "someone else's bump");
         let main_before = git::rev_parse(&repo, "main").unwrap();
+        assert!(merge_lock(&repo, &wt, "nixos-update", "main", &p).is_err());
+        assert_eq!(git::rev_parse(&repo, "main").unwrap(), main_before);
+    }
+
+    /// An update adopted from the remote (#8) whose commit changed only the
+    /// configuration: the worktree's branch on that commit, with `main`'s
+    /// own lock.
+    fn adopted_config_change(name: &str) -> (PathBuf, PathBuf, PendingUpdate) {
+        let (repo, wt, mut p) = checked_update(name);
+        git::git(&wt, &["checkout", "--", "flake.lock"]).unwrap();
+        std::fs::write(wt.join("configuration.nix"), "{ }\n").unwrap();
+        commit_all(&wt, "configure on another host");
+        p.lock_hash = git::hash_object(&wt, "flake.lock").unwrap();
+        p.adopted = Some(git::rev_parse(&wt, "HEAD").unwrap());
+        (repo, wt, p)
+    }
+
+    #[test]
+    fn an_adopted_commit_is_merged_by_fast_forwarding_main_to_it() {
+        let (repo, wt, p) = adopted_config_change("merge-adopted");
+        assert!(worktree_has_update_lock(&repo, &wt, &p).unwrap());
+        merge_lock(&repo, &wt, "nixos-update", "main", &p).unwrap();
+        assert_eq!(
+            git::rev_parse(&repo, "main").unwrap(),
+            *p.adopted.as_ref().unwrap()
+        );
+    }
+
+    /// The lock cannot tell a reset branch from that update -- both carry
+    /// `main`'s lock -- so the adopted commit has to. Without it the reset
+    /// branch read as holding the update, and the merge as already done.
+    #[test]
+    fn a_reset_branch_does_not_pass_for_an_adopted_update() {
+        let (repo, wt, p) = adopted_config_change("merge-adopted-reset");
+        git::ensure_worktree(&repo, &wt, "nixos-update", "main").unwrap();
+        let main_before = git::rev_parse(&repo, "main").unwrap();
+        assert!(!worktree_has_update_lock(&repo, &wt, &p).unwrap());
         assert!(merge_lock(&repo, &wt, "nixos-update", "main", &p).is_err());
         assert_eq!(git::rev_parse(&repo, "main").unwrap(), main_before);
     }
@@ -2306,6 +2502,8 @@ mod tests {
             check_interval: None,
             auto_build: false,
             quiet_inputs: Vec::new(),
+            remote: Some("origin".into()),
+            auto_push: false,
         };
         std::fs::create_dir_all(&cfg.cache_dir).unwrap();
         let log = Log::default();
@@ -2346,6 +2544,7 @@ mod tests {
             roots: Vec::new(),
             plan: None,
             baseline: None,
+            adopted: None,
         };
         state::save_pending(&worker.cfg.state_file(), &p).unwrap();
         p

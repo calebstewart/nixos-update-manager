@@ -855,6 +855,7 @@ mod tests {
             roots: Vec::new(),
             plan: None,
             baseline: None,
+            adopted: None,
         }
     }
 

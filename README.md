@@ -66,6 +66,10 @@ finds nothing new, or a reboot leaves it where it was.
   uncommitted work never holds them up. Each check compares what `main` builds
   without the lock bump with what is running, and says so when the update also
   carries or reverts other changes (a rollback, an unswitched commit).
+- Several hosts, one lock: a check fetches `main` from `origin` first, and
+  when another host has already pushed an update that fast-forwards from
+  yours, that commit is the update, with no `nix flake update` of its own.
+  With `autoPush`, an apply pushes this host's lock bump for the others.
 - A **Blocked** state, with its own icon, for the one unsafe apply: a modified
   `flake.lock`, or uncommitted changes while the running system is not what
   `main` builds. The daemon never stashes.
@@ -148,6 +152,8 @@ services.nixos-update-manager = {
 | `flakePath` | *required* | Git checkout of the flake to update and merge back into. |
 | `branch` | `"nixos-update"` | Branch the update is built on. Fast-forwarded into `mainBranch` after a successful apply. |
 | `mainBranch` | `"main"` | The checkout's own branch: what checks build from and what a successful apply fast-forwards. Must differ from `branch`. |
+| `remote` | `"origin"` | Remote a check fetches `mainBranch` from first. A remote branch that is ahead is the update, and no `nix flake update` runs. Null checks locally only. |
+| `autoPush` | `false` | After an apply merges this host's own lock bump, push `mainBranch` to `remote`, fast-forward only. A failed push is a caveat on the applied notification. |
 | `checkInterval` | `null` | Check on this interval without being asked (`"30m"`, `"6h"`, `"1h30m"`, `"1d"`). Null means only from the tray. |
 | `autoBuild` | `false` | Build as soon as a scheduled check finds an update. Applying is never automatic. |
 | `quietInputs` | `[ ]` | Inputs whose movement alone a scheduled check does not notify about. Still updated and built. |
@@ -168,7 +174,9 @@ Everything the daemon touches outside your checkout lives in
 `~/.cache/nixos-update-manager`:
 
 - `worktree/` is a `git worktree` of your flake on the update branch. Checks
-  run `nix flake update` there, never in your working copy.
+  run `nix flake update` there, never in your working copy, unless `origin`'s
+  `main` is ahead of yours, in which case the worktree is put on that commit
+  and it is the update.
 - `result-system` and `result-home` are the out-links of a built update.
 - `state.json` is the pending update, so it survives restarts.
 - `troubleshoot.md` is the latest failure report.

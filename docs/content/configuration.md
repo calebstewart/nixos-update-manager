@@ -12,6 +12,8 @@ services.nixos-update-manager = {
   enable = true;
   flakePath = "${config.home.homeDirectory}/nixos";
   branch = "nixos-update";
+  remote = "origin";
+  autoPush = true;
 
   checkInterval = "6h";
   autoBuild = true;
@@ -37,6 +39,8 @@ services.nixos-update-manager = {
 | `flakePath` | string | *required* | Git checkout of the flake to update and merge back into. |
 | `branch` | string | `"nixos-update"` | Branch the update is built on, in a worktree of its own. Fast-forwarded into `mainBranch` after a successful apply. |
 | `mainBranch` | string | `"main"` | The checkout's own branch: what checks build from and what a successful apply fast-forwards. Must differ from `branch`. |
+| `remote` | null or string | `"origin"` | Remote a check fetches `mainBranch` from first. A remote branch that is ahead is the update, and no `nix flake update` runs. Null checks locally only. |
+| `autoPush` | bool | `false` | After an apply merges this host's own lock bump, push `mainBranch` to `remote`, fast-forward only. A failed push is a caveat on the applied notification. |
 | `checkInterval` | null or span | `null` | Check on this interval unasked (`"30m"`, `"6h"`, `"1h30m"`, `"1d"`). Null means only from the tray. |
 | `autoBuild` | bool | `false` | Build as soon as a scheduled check finds an update. Applying is never automatic. |
 | `quietInputs` | list of string | `[ ]` | Inputs whose movement alone a scheduled check does not notify about. Still updated and built. |
@@ -80,6 +84,40 @@ An apply is refused, in the blocked state, in two cases:
 
 The daemon says so once, re-polls every 30 seconds, and clears itself when you
 commit or discard the changes.
+
+## Several hosts on one repository
+
+When more than one machine runs the daemon against clones of the same
+repository, each would otherwise commit its own lock bump to its own `main`.
+The histories diverge, and the next pull conflicts on `flake.lock`. So a check
+starts by fetching `mainBranch` from `remote` (`origin` unless you set it):
+
+- If the remote's branch is ahead and your `main` fast-forwards to it, that
+  commit *is* the update. No `nix flake update` runs. The check evaluates and
+  plans the remote's commit as it is, lock included, and an apply fast-forwards
+  `main` to it. The review dialog lists no moved inputs for such an update,
+  since nix never printed any; the package changes are there as usual.
+- Otherwise the check updates the lock locally as it always has. That covers a
+  remote with nothing new, one that is behind your `main`, one that has
+  diverged from it (logged; reconcile the two by hand), one the checkout does
+  not have, and one that cannot be reached. Offline, the check goes by
+  whatever was fetched last, so an update another host pushed before you went
+  offline is still adopted.
+
+Fetching updates only the remote-tracking ref `refs/remotes/<remote>/<main>`,
+as `git fetch` would. Nothing of yours moves until an apply.
+
+```nix
+autoPush = true;
+```
+
+With `autoPush`, an apply that merged a lock bump of this host's own pushes
+`main` to `remote` straight after the merge, so the next host to check adopts
+it. The push is fast-forward only. If it fails (another host pushed first, or
+the remote is unreachable) the update stays applied and merged, and the
+"Update applied" notification carries the reason as a caveat. The daemon runs
+git without a terminal, so the remote has to be reachable without a prompt: an
+SSH agent, or a credential helper.
 
 ## Checking on a schedule
 
@@ -240,6 +278,7 @@ would set.
 nixos-update-manager --flake PATH [--branch NAME] [--main-branch NAME] [--host NAME] [--user NAME]
     [--cache-dir DIR] [--icon-dir DIR] [--terminal CMD] [--terminal-arg ARG]...
     [--editor CMD] [--claude PATH] [--review-dialog PATH]
+    [--remote NAME] [--auto-push]
     [--check-interval SPAN] [--auto-build] [--quiet-input NAME]...
 ```
 
@@ -257,6 +296,8 @@ nixos-update-manager --flake PATH [--branch NAME] [--main-branch NAME] [--host N
 | `--editor CMD` | `NIXOS_UPDATE_EDITOR` | `$EDITOR`, then `nvim` |
 | `--claude PATH` | `NIXOS_UPDATE_CLAUDE` | `claude` from `PATH` |
 | `--review-dialog PATH` | `NIXOS_UPDATE_REVIEW_DIALOG` | `nixos-update-review` beside the daemon |
+| `--remote NAME` | `NIXOS_UPDATE_REMOTE` | `origin`; `--remote ""` for none |
+| `--auto-push` | `NIXOS_UPDATE_AUTO_PUSH` | off |
 | `--check-interval SPAN` | `NIXOS_UPDATE_CHECK_INTERVAL` | off |
 | `--auto-build` | `NIXOS_UPDATE_AUTO_BUILD` | off |
 | `--quiet-input NAME` | `NIXOS_UPDATE_QUIET_INPUTS` (comma-separated) | none; repeatable |

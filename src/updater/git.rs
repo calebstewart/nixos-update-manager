@@ -5,10 +5,16 @@ use anyhow::{anyhow, bail, Context, Result};
 
 /// Run git in `dir`, returning trimmed stdout, with stderr in the error.
 pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    git_env(dir, args, &[])
+}
+
+/// [`git`] with extra environment variables.
+fn git_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(args)
+        .envs(env.iter().copied())
         .output()
         .with_context(|| format!("failed to run git {}", args.join(" ")))?;
     if !output.status.success() {
@@ -31,6 +37,70 @@ pub fn rev_parse(repo: &Path, rev: &str) -> Result<String> {
 /// `name` fall through to a tag, a remote-tracking ref or `HEAD`.
 pub fn branch_ref(name: &str) -> String {
     format!("refs/heads/{name}")
+}
+
+/// The remote-tracking ref `remote`'s branch `name` is fetched into.
+pub fn remote_branch_ref(remote: &str, name: &str) -> String {
+    format!("refs/remotes/{remote}/{name}")
+}
+
+/// The environment of every git call that talks to a remote. The daemon
+/// runs with no terminal, so a credential prompt could only hang: fail
+/// instead, and let the caller fall back.
+const NETWORK_ENV: &[(&str, &str)] = &[("GIT_TERMINAL_PROMPT", "0")];
+
+/// Is `remote` configured in `repo`?
+pub fn has_remote(repo: &Path, remote: &str) -> Result<bool> {
+    Ok(git(repo, &["remote"])?.lines().any(|line| line == remote))
+}
+
+/// Fetch `remote`'s branch `name` into its remote-tracking ref, the same
+/// ref a plain `git fetch` would update. Nothing local moves.
+pub fn fetch_branch(repo: &Path, remote: &str, name: &str) -> Result<()> {
+    let refspec = format!("+{}:{}", branch_ref(name), remote_branch_ref(remote, name));
+    git_env(
+        repo,
+        &["fetch", "--quiet", "--no-tags", remote, &refspec],
+        NETWORK_ENV,
+    )?;
+    Ok(())
+}
+
+/// Push the local branch `name` to the same branch on `remote`. No `+` on
+/// the refspec, so the remote refuses anything but a fast-forward.
+pub fn push_branch(repo: &Path, remote: &str, name: &str) -> Result<()> {
+    let refspec = format!("{}:{}", branch_ref(name), branch_ref(name));
+    git_env(repo, &["push", "--quiet", remote, &refspec], NETWORK_ENV)?;
+    Ok(())
+}
+
+/// Is `ancestor` an ancestor of (or the same commit as) `descendant`?
+///
+/// `merge-base --is-ancestor` answers 0 or 1; anything else is git failing.
+pub fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .output()
+        .context("failed to run git merge-base")?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!(
+            "git merge-base --is-ancestor {ancestor} {descendant} failed in {}:\n{}",
+            repo.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+    }
+}
+
+/// Move the worktree's branch, index and files to `rev`, leaving nothing
+/// untracked: the update branch becomes exactly that commit.
+pub fn reset_worktree(worktree: &Path, rev: &str) -> Result<()> {
+    git(worktree, &["reset", "--quiet", "--hard", rev])?;
+    git(worktree, &["clean", "-fdx"])?;
+    Ok(())
 }
 
 /// Does `path` have uncommitted (staged or unstaged) changes in `repo`?

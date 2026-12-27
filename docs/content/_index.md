@@ -77,6 +77,10 @@ re-check that finds nothing new all leave it where it was.
   system and home profile: when they differ — a rollback, a commit you never
   switched to, a system built from uncommitted work — the tray and the
   notification say the update also carries or reverts other changes.
+- **Several hosts, one lock.** A check fetches `main` from `origin` first.
+  When another host has already pushed an update that yours fast-forwards to,
+  that commit is the update, and no `nix flake update` of its own runs. With
+  `autoPush`, an apply pushes this host's lock bump for the others to adopt.
 - **A blocked state, for the one unsafe apply.** An apply is refused, with an
   icon of its own, when `flake.lock` is modified in the checkout, or when the
   checkout has uncommitted changes *and* the running system is not what `main`
