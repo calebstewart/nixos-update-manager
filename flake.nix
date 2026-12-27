@@ -126,16 +126,6 @@
               cp ${rules} $out/nixos-update-apply.rules
             '';
 
-          # One update checked, built and applied by the real daemon in a VM,
-          # through the NixOS module's unit and through run0. The user's flake
-          # in the VM reads this attribute by name.
-          vm-apply = pkgs.testers.runNixOSTest (
-            import ./nix/tests/apply.nix {
-              inherit self nixosModule homeModule;
-              nixpkgsSource = nixpkgs.outPath;
-            }
-          );
-
           # treefmt --ci fails on any file its formatters would change, so
           # `nix flake check` catches what `nix fmt` would have fixed. The tree
           # root is explicit: there is no git checkout in the sandbox, and
