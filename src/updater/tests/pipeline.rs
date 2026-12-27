@@ -2185,3 +2185,44 @@ fn a_rate_limited_check_keeps_an_adopted_update() {
     );
     assert!(worker.cfg.state_file().exists());
 }
+
+/// An unbuilt config-only adopted update whose worktree a later check
+/// reset onto `main`: `main`'s lock is still there, so only the adopted
+/// commit tells the build, and a restart, that the update is gone.
+fn adopted_unbuilt_then_reset(name: &str) -> (Worker, Log, StandIns) {
+    let (mut worker, log, _repo) = fake_worker(name);
+    let s = StandIns::new(&worker);
+    let origin = add_origin(&worker);
+    push_from_another_host(&origin, "configuration.nix", "{ }\n");
+    worker.check(Trigger::Manual);
+    assert!(pending_of(&worker).adopted.is_some());
+    let (flake, wt) = (&worker.cfg.flake, worker.cfg.worktree());
+    git::ensure_worktree(flake, &wt, &worker.cfg.branch, &worker.cfg.main_branch).unwrap();
+    take(&log);
+    (worker, log, s)
+}
+
+#[test]
+fn building_an_adopted_update_whose_worktree_was_reset_is_refused() {
+    let (mut worker, log, s) = adopted_unbuilt_then_reset("e2e-adopt-reset-build");
+    let builds = s.count("nix build");
+
+    worker.build(Trigger::Manual);
+
+    assert!(take(&log).contains(&Seen::Error(
+        "Update no longer applies".into(),
+        "The checked lock file is gone from the worktree; run Check for updates again.".into()
+    )));
+    assert_eq!(s.count("nix build"), builds);
+}
+
+#[test]
+fn an_unbuilt_adopted_update_whose_worktree_was_reset_is_discarded_on_restore() {
+    let (worker, _log, _s) = adopted_unbuilt_then_reset("e2e-adopt-reset-restore");
+    let (mut worker, _log) = restart(&worker);
+
+    worker.restore();
+
+    assert!(matches!(worker.state, State::Idle));
+    assert!(!worker.cfg.state_file().exists());
+}
