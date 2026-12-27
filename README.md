@@ -146,8 +146,8 @@ services.nixos-update-manager = {
   claudePackage = pkgs.claude-code;
 
   icons = {
-    error = "#f38ba8";
-    updatesAvailable = "#f9e2af";
+    error = "#b91c1c";
+    updatesAvailable = "#b45309";
   };
 };
 ```
@@ -223,15 +223,16 @@ once you commit or discard the changes.
 ## Icons
 
 The tray and menu icons are rendered at build time from SVG sources with
-[resvg](https://github.com/linebender/resvg). Every state shares one
-silhouette (an arrow landing on a baseline); state is carried by the
-arrowhead, the baseline and the colour. The colours are arguments of the icons
-derivation, so they can be changed without rebuilding the daemon:
+[resvg](https://github.com/linebender/resvg). Every status icon is the
+application mark's rounded tile with a white arrow landing on a baseline;
+state is carried by the tile's colour, the arrowhead and the baseline. The
+colours are arguments of the icons derivation (each one the colour of a tile,
+so it has to carry white), and can be changed without rebuilding the daemon:
 
 ```nix
 pkgs.nixos-update-manager-icons.override {
-  error = "#ff0000";
-  building = "#94e2d5";
+  error = "#b91c1c";
+  building = "#0e7490";
 }
 ```
 

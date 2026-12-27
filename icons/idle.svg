@@ -1,16 +1,23 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"
-     color="#cdd6f4" fill="none" stroke="currentColor" stroke-width="2"
-     stroke-linecap="round" stroke-linejoin="round">
+     color="#475569">
   <!--
-    The arrow landing on a baseline is the identity mark and appears in every
-    state: whatever the daemon is doing, the tray has to say "updates" first.
-    State rides on the arrow's weight, the baseline's treatment and the colour.
+    The application mark (app.svg) is the family: every status icon is its
+    rounded tile, recoloured per state, with the mark's own white glyph
+    inside: the arrow landing on a baseline, stroke 2.4, drawn for 16px.
+    The tile supplies its own contrast, so one palette reads on light and
+    dark panels. State rides on the tile's hue, the arrowhead (stroked /
+    solid) and the baseline (solid / dashed / gapped / progress track).
 
-    Idle is the resting shape. up-to-date.svg is deliberately identical to it,
-    separated only by hue: both mean "nothing to do", and idle only exists
-    until the first check runs.
+    Idle is the resting shape. up-to-date.svg is deliberately identical to
+    it, separated only by hue: both mean "nothing to do", and idle only
+    exists until the first check runs. The baseline sits at y=18 in every
+    state, so the glyph does not jump when the daemon changes state.
   -->
-  <path d="M12 3v10"/>
-  <path d="m7 10 5 5 5-5"/>
-  <path d="M4 18.5h16"/>
+  <rect x="1" y="1" width="22" height="22" rx="5.5" fill="currentColor"/>
+  <g fill="none" stroke="#ffffff" stroke-width="2.4"
+     stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 5.5v8"/>
+    <path d="m8 10.5 4 4 4-4"/>
+    <path d="M6.5 18h11"/>
+  </g>
 </svg>

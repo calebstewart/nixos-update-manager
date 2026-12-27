@@ -1,15 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"
-     color="#fab387" fill="none" stroke="currentColor" stroke-width="2"
-     stroke-linecap="round" stroke-linejoin="round">
+     color="#c2410c">
   <!--
     Wants attention (solid head) and cannot land: the ground directly under
-    the tip is missing. The gap is the third baseline treatment after solid
-    and dashed; checking.svg explains why its dashes stay short and even;
-    a single central gap is this state's signal, not busy's. Round caps eat
-    a unit at each end, so the visible gap is x=10-14, centred on the tip.
+    the tip is missing. Round caps reach 1.2 past each segment, so the
+    visible gap is x=10.4-13.6, centred on the tip.
   -->
-  <path d="M12 3v6"/>
-  <path d="M6.5 9h11L12 15.5Z" fill="currentColor" stroke="none"/>
-  <path d="M4 18.5h5"/>
-  <path d="M15 18.5h5"/>
+  <rect x="1" y="1" width="22" height="22" rx="5.5" fill="currentColor"/>
+  <g fill="none" stroke="#ffffff" stroke-width="2.4"
+     stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 5.5v5"/>
+    <path d="M8 10.5h8L12 14.5Z" fill="#ffffff"/>
+    <path d="M6.5 18h2.7M14.8 18h2.7"/>
+  </g>
 </svg>

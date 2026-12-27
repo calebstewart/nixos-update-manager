@@ -399,26 +399,32 @@ pub fn clip(text: &str, max: usize) -> String {
 //
 // `icons/*.svg` rewritten for Strata, which strokes `glyph-path` in its own
 // colour with round caps and joins (its Glyph.qml) -- no fill, no dash array,
-// no per-state hue. Same 24-unit grid, same silhouette and baseline y, so only
-// the channels that survive stroking are kept: the arrowhead (a stroked
-// chevron when settled, a closed outlined triangle where the tray's is solid)
-// and the baseline, every variant of which is plain segments. The SVGs stay
-// the source of truth for the tray; these follow them by hand.
+// no per-state hue, and so no tile. It gets the white glyph from inside the
+// tray's tile, scaled x1.4 about the centre to fill the 24-unit grid like
+// other apps' glyphs: same proportions as the application mark, and one
+// baseline y (20.5) across every state here. Only the channels that survive
+// stroking are kept: the arrowhead (a stroked chevron when settled; where the
+// tray's is solid, the same triangle closed, which under a round join has the
+// filled head's footprint) and the baseline, every variant of which is plain
+// segments. The SVGs stay the source of truth for the tray; these follow them
+// by hand.
 
 /// The settled arrow: idle and up-to-date.
-const ARROW: &str = "M12 3v10M7 10l5 5 5-5";
+const ARROW: &str = "M12 3v11M6.5 10l5.5 5.5 5.5-5.5";
 /// The arrow with the tray's solid arrowhead, as an outline.
-const ARROW_SOLID: &str = "M12 3v6M6.5 9h11L12 15.5Z";
-const BASELINE: &str = "M4 18.5h16";
-/// `stroke-dasharray: 4 2` over the 16-unit baseline.
-const BASELINE_DASHED: &str = "M4 18.5h4m2 0h4m2 0h4";
+const ARROW_SOLID: &str = "M12 3v7M6.5 10h11L12 15.5Z";
+const BASELINE: &str = "M4.5 20.5h15";
+/// checking.svg's three dashes. Strata strokes them with round caps, so they
+/// span the solid baseline's own 4.5-19.5 and the gaps are wide enough to
+/// survive the caps.
+const BASELINE_DASHED: &str = "M4.5 20.5h3m3 0h3m3 0h3";
 /// The gap under the tip: the arrow cannot land.
-const BASELINE_GAPPED: &str = "M4 18.5h5M15 18.5h5";
-/// error.svg: the arrow at ~70 %, its baseline, and an exclamation whose dot
-/// sits at the baseline's height. The dot is a segment of 0.01, not zero:
-/// a canvas prunes zero-length subpaths before stroking, which is why
-/// Strata's own glyphs spell their dots `h.01`.
-const ERROR: &str = "M7.5 4v7.5M3.75 8.25l3.75 3.75 3.75-3.75M1.5 15.5h12M19.5 6v6.5M19.5 15.6h.01";
+const BASELINE_GAPPED: &str = "M4.5 20.5h4M15.5 20.5h4";
+/// error.svg: an exclamation landing on the baseline in place of the arrow.
+/// The dot is a segment of 0.01, not zero: a canvas prunes zero-length
+/// subpaths before stroking, which is why Strata's own glyphs spell their
+/// dots `h.01`.
+const ERROR: &str = "M12 3.5v8M12 16h.01M4.5 20.5h15";
 
 pub fn glyph(state: &State) -> String {
     match state {
@@ -432,20 +438,21 @@ pub fn glyph(state: &State) -> String {
     }
 }
 
-/// building.svg's bar, drawn as only its filled part: the first `16·p/100`
-/// units of the baseline, in tenths like nix/icons.nix's frames. 0 % draws no
-/// bar at all -- with round caps a zero-length one would be a dot.
+/// building.svg's bar, drawn as only its filled part: the first `15·p/100`
+/// units of the baseline, in hundredths (exact for every whole percent). 0 %
+/// draws no bar at all -- with round caps a zero-length one would be a dot.
 pub fn building_glyph(percent: u8) -> String {
-    let tenths = (u32::from(percent.min(100)) * 160 + 50) / 100;
-    if tenths == 0 {
+    let hundredths = u32::from(percent.min(100)) * 15;
+    if hundredths == 0 {
         return ARROW_SOLID.to_string();
     }
-    let length = if tenths % 10 == 0 {
-        format!("{}", tenths / 10)
-    } else {
-        format!("{}.{}", tenths / 10, tenths % 10)
+    let (whole, frac) = (hundredths / 100, hundredths % 100);
+    let length = match (frac, frac % 10) {
+        (0, _) => format!("{whole}"),
+        (_, 0) => format!("{whole}.{}", frac / 10),
+        _ => format!("{whole}.{frac:02}"),
     };
-    format!("{ARROW_SOLID}M4 18.5h{length}")
+    format!("{ARROW_SOLID}M4.5 20.5h{length}")
 }
 
 // ---------------------------------------------------------------------------
@@ -1439,9 +1446,11 @@ mod tests {
     #[test]
     fn the_building_bar_grows_with_the_fraction() {
         assert_eq!(building_glyph(0), ARROW_SOLID);
-        assert_eq!(building_glyph(42), format!("{ARROW_SOLID}M4 18.5h6.7"));
-        assert_eq!(building_glyph(50), format!("{ARROW_SOLID}M4 18.5h8"));
-        assert_eq!(building_glyph(100), format!("{ARROW_SOLID}M4 18.5h16"));
+        assert_eq!(building_glyph(1), format!("{ARROW_SOLID}M4.5 20.5h0.15"));
+        assert_eq!(building_glyph(42), format!("{ARROW_SOLID}M4.5 20.5h6.3"));
+        assert_eq!(building_glyph(50), format!("{ARROW_SOLID}M4.5 20.5h7.5"));
+        assert_eq!(building_glyph(60), format!("{ARROW_SOLID}M4.5 20.5h9"));
+        assert_eq!(building_glyph(100), format!("{ARROW_SOLID}M4.5 20.5h15"));
         assert_eq!(building_glyph(100), building_glyph(255));
     }
 

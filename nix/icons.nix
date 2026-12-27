@@ -11,8 +11,12 @@
 #
 #   pkgs.nixos-update-manager-icons.override { error = "#ff0000"; }
 #
-# The SVG sources draw entirely in `currentColor`; a one-line stylesheet is what
-# assigns the colour, which is why nothing here has to rewrite the sources. The
+# Each status colour is the colour of that state's *tile*: the status icons are
+# the application mark's rounded tile, recoloured, with a white glyph inside, so
+# a colour must carry white (the defaults are 600-700 shades; a pale colour
+# chosen for the old bare glyphs gives white on pale). The SVG sources draw the
+# tile in `currentColor`; a one-line stylesheet is what assigns the colour,
+# which is why nothing here has to rewrite the sources. The
 # building state's progress frames come out of the same stylesheet: one
 # `stroke-dasharray` per frame on the bar's path, so the 21 frames are one SVG
 # rendered 21 times rather than 21 sources to keep in step.
@@ -21,14 +25,14 @@
   runCommand,
   resvg,
 
-  idle ? "#9399b2",
-  checking ? "#89b4fa",
-  upToDate ? "#a6e3a1",
-  updatesAvailable ? "#f9e2af",
-  applying ? "#cba6f7",
-  building ? "#94e2d5",
-  error ? "#f38ba8",
-  blocked ? "#fab387",
+  idle ? "#475569",
+  checking ? "#2563eb",
+  upToDate ? "#15803d",
+  updatesAvailable ? "#d97706",
+  applying ? "#7c3aed",
+  building ? "#0369a1",
+  error ? "#dc2626",
+  blocked ? "#c2410c",
 
   # The tray menu's own glyphs. One neutral colour for all of them: these are
   # actions, so unlike the status icons they carry no meaning in their hue.
@@ -44,15 +48,16 @@ let
   # rounds its progress to the nearest frame; at 16px a finer step is invisible.
   progressStep = 5;
 
-  # The baseline runs from x=4 to x=20: 16 user units. A frame at p % draws the
-  # first 16*p/100 of it. Computed in tenths, which is exact for multiples of 5,
-  # because resvg does not honour `pathLength` and the length must be absolute.
+  # The baseline runs from x=6.5 to x=17.5: 11 user units. A frame at p % draws
+  # the first 11*p/100 of it. Computed in hundredths (p*11), which is exact for
+  # every whole percent, because resvg does not honour `pathLength` and the
+  # length must be absolute.
   frameCss =
     p:
     let
-      tenths = p * 8 / 5;
+      hundredths = p * 11;
     in
-    "#progress { stroke-dasharray: ${toString (tenths / 10)}.${toString (lib.mod tenths 10)} 100; }";
+    "#progress { stroke-dasharray: ${toString (hundredths / 100)}.${lib.fixedWidthNumber 2 (lib.mod hundredths 100)} 100; }";
 
   # Argument names are camelCase for the Nix side; `file` is the SVG stem and
   # the icon name the daemon looks up. This table is the only place the two
