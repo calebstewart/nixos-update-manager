@@ -856,9 +856,13 @@ impl DbusTiles {
             "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',\
              member='NameOwnerChanged',arg0='{NAME}'"
         ))?;
+        // Strict: any peer can unicast us a look-alike NameOwnerChanged, and
+        // believing one would let it name itself Strata's owner. The bus
+        // driver's own signals carry its well-known name as the sender.
         let tx = events.clone();
         conn.start_receive(
-            MatchRule::new_signal("org.freedesktop.DBus", "NameOwnerChanged"),
+            MatchRule::new_signal("org.freedesktop.DBus", "NameOwnerChanged")
+                .with_strict_sender("org.freedesktop.DBus"),
             Box::new(move |msg, _| {
                 if let (Some(name), _, Some(new)) = msg.get3::<String, String, String>() {
                     if name == NAME {
