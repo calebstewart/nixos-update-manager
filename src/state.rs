@@ -77,6 +77,13 @@ pub struct PendingUpdate {
     /// checkout treats as differing.
     #[serde(default)]
     pub baseline: Option<Baseline>,
+    /// The remote commit this update *is*, when the check adopted the
+    /// remote's main branch instead of running `nix flake update` (#8): the
+    /// worktree's branch sits on it with its lock committed, and an apply
+    /// fast-forwards `main` to it. `None` for an update the check made
+    /// itself, whose lock is uncommitted on top of `main_rev`.
+    #[serde(default)]
+    pub adopted: Option<String>,
 }
 
 impl PendingUpdate {
@@ -292,6 +299,7 @@ mod tests {
         assert_eq!(pending.lock_hash, "");
         assert!(pending.plan.is_none());
         assert!(pending.baseline.is_none());
+        assert!(pending.adopted.is_none());
     }
 
     fn with_baseline(differs: Vec<Scope>) -> PendingUpdate {
@@ -314,6 +322,7 @@ mod tests {
                 home: "/nix/store/bbb".into(),
                 differs,
             }),
+            adopted: None,
         }
     }
 
@@ -377,6 +386,7 @@ mod tests {
             roots: Vec::new(),
             plan: None,
             baseline: None,
+            adopted: None,
         };
         let request = pending.review_request("host");
         assert_eq!(request.version, PROTOCOL_VERSION);

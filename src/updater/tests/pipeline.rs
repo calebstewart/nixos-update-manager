@@ -1794,3 +1794,394 @@ fn a_rate_limited_check_keeps_a_pending_update_on_another_main_branch() {
     assert_eq!(pending_of(&worker), before);
     assert!(worker.cfg.state_file().exists());
 }
+
+// The remote (#8). Every origin is a bare repository next to the checkout,
+// so no test reaches a real remote.
+
+/// Give the worker's checkout an `origin` holding its main branch, the way
+/// a clone would have one.
+fn add_origin(worker: &Worker) -> PathBuf {
+    let root = worker.cfg.flake.parent().unwrap();
+    let origin = root.join("origin.git");
+    let main = &worker.cfg.main_branch;
+    git::git(
+        root,
+        &["init", "-q", "--bare", "-b", main, origin.to_str().unwrap()],
+    )
+    .unwrap();
+    git::git(
+        &worker.cfg.flake,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    )
+    .unwrap();
+    git::git(&worker.cfg.flake, &["push", "-q", "origin", main]).unwrap();
+    origin
+}
+
+/// Another host's clone of `origin`, fresh.
+fn clone_of(origin: &Path, name: &str) -> PathBuf {
+    let root = origin.parent().unwrap();
+    let clone = root.join(name);
+    let _ = std::fs::remove_dir_all(&clone);
+    git::git(
+        root,
+        &[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    clone
+}
+
+/// Another host commits `contents` to `file` on main and pushes it. The
+/// pushed commit.
+fn push_from_another_host(origin: &Path, file: &str, contents: &str) -> String {
+    let other = clone_of(origin, "other-host");
+    std::fs::write(other.join(file), contents).unwrap();
+    commit_all(&other, "committed on another host");
+    git::git(&other, &["push", "-q", "origin", "HEAD"]).unwrap();
+    git::rev_parse(&other, "HEAD").unwrap()
+}
+
+/// A daemon on another host: a clone of `origin` with a cache of its own.
+fn worker_on_another_host(worker: &Worker, origin: &Path) -> (Worker, Log) {
+    let flake = clone_of(origin, "second-host");
+    for (k, v) in [
+        ("user.name", "test"),
+        ("user.email", "test@example.invalid"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git::git(&flake, &["config", k, v]).unwrap();
+    }
+    let mut cfg = worker.cfg.clone();
+    cfg.cache_dir = flake.parent().unwrap().join("second-host-cache");
+    let _ = std::fs::remove_dir_all(&cfg.cache_dir);
+    std::fs::create_dir_all(&cfg.cache_dir).unwrap();
+    cfg.flake = flake;
+    let log = Log::default();
+    let worker = Worker::new(
+        cfg,
+        Box::new(RecordingNotify(log.clone())),
+        Box::new(RecordingUi(log.clone())),
+        None,
+        Canceller::default(),
+    );
+    (worker, log)
+}
+
+fn main_rev(worker: &Worker) -> String {
+    git::rev_parse(&worker.cfg.flake, &git::branch_ref(&worker.cfg.main_branch)).unwrap()
+}
+
+fn origin_main(origin: &Path) -> String {
+    git::rev_parse(origin, "refs/heads/main").unwrap()
+}
+
+/// A remote that is ahead is the update: its commit is built and applied
+/// as it is, no `nix flake update` runs, and the apply fast-forwards `main`
+/// to that commit rather than committing a lock of its own.
+#[test]
+fn a_remote_that_is_ahead_is_adopted_instead_of_updating_the_lock() {
+    let (mut worker, log, _repo) = fake_worker("e2e-adopt");
+    let s = StandIns::new(&worker);
+    let origin = add_origin(&worker);
+    // Only so the stand-in evaluates the remote's lock as the new side.
+    s.knob("update.lock", UPDATED_LOCK);
+    let pushed = push_from_another_host(&origin, "flake.lock", UPDATED_LOCK);
+    let main_before = main_rev(&worker);
+
+    worker.check(Trigger::Manual);
+
+    assert_eq!(
+        take(&log),
+        vec![
+            Seen::State("Checking"),
+            Seen::Status("Checking for updates".into()),
+            Seen::ClearStatus,
+            Seen::ClearFailure,
+            Seen::HasError(false),
+            Seen::UpdatesAvailable { built: false },
+            Seen::State("UpdatesAvailable"),
+        ]
+    );
+    assert_eq!(s.count("nix flake"), 0);
+    let pending = pending_of(&worker);
+    assert_eq!(pending.adopted.as_deref(), Some(pushed.as_str()));
+    assert_eq!(pending.main_rev, main_before);
+    assert_eq!(pending.lock_hash, updated_lock_hash(&worker));
+    assert_eq!(pending.summary.short(), SUMMARY);
+    // Evaluated at main's own lock, before the worktree moved.
+    assert!(!pending.baseline_differs());
+    assert!(pending.baseline.is_some());
+    // A check moves nothing of the user's.
+    assert_eq!(main_rev(&worker), main_before);
+    assert_eq!(state::load_pending(&worker.cfg.state_file()), Some(pending));
+
+    worker.build(Trigger::Manual);
+    assert!(pending_of(&worker).built());
+    take(&log);
+    worker.apply(ApplyMode::Full);
+
+    assert_eq!(
+        take(&log),
+        applied(Seen::Info("Update applied".into(), SUMMARY.into()))
+    );
+    assert_eq!(main_rev(&worker), pushed);
+    assert_eq!(s.count("activate main-lock=updated"), 1);
+    assert_eq!(s.home_profile(), s.store.join("home-new"));
+}
+
+/// The issue's acceptance criterion: the first host updates, applies and
+/// pushes; the second adopts that lock instead of generating its own.
+#[test]
+fn a_second_clone_adopts_the_lock_the_first_pushed() {
+    let (mut first, _log, _repo) = fake_worker("e2e-two-hosts");
+    first.cfg.auto_push = true;
+    let s = StandIns::new(&first);
+    let origin = add_origin(&first);
+    // Cloned before the first host has anything to push.
+    let (mut second, _log) = worker_on_another_host(&first, &origin);
+    s.knob("update.lock", UPDATED_LOCK);
+
+    first.check(Trigger::Manual);
+    assert_eq!(pending_of(&first).adopted, None);
+    first.build(Trigger::Manual);
+    first.apply(ApplyMode::Full);
+    assert!(matches!(first.state, State::Idle));
+    assert_eq!(origin_main(&origin), main_rev(&first));
+    let updates = s.count("nix flake");
+    assert_eq!(updates, 1);
+
+    second.check(Trigger::Manual);
+
+    let pending = pending_of(&second);
+    assert_eq!(s.count("nix flake"), updates);
+    assert_eq!(pending.adopted.as_deref(), Some(main_rev(&first).as_str()));
+    assert_eq!(pending.lock_hash, main_lock(&first));
+}
+
+/// Without `autoPush` nothing leaves the machine.
+#[test]
+fn without_auto_push_an_apply_pushes_nothing() {
+    let (mut worker, _log, _s) = built("e2e-no-push");
+    let origin = add_origin(&worker);
+    let before = origin_main(&origin);
+
+    worker.apply(ApplyMode::Full);
+
+    assert!(matches!(worker.state, State::Idle));
+    assert_eq!(main_lock(&worker), updated_lock_hash(&worker));
+    assert_eq!(origin_main(&origin), before);
+}
+
+/// A push the remote refuses -- another host got there first -- does not
+/// undo the apply; it is a caveat on it, like a failed merge.
+#[test]
+fn a_rejected_push_is_a_caveat_on_the_applied_update() {
+    let (mut worker, log, s) = built("e2e-push-rejected");
+    worker.cfg.auto_push = true;
+    let origin = add_origin(&worker);
+    let theirs = push_from_another_host(&origin, "other.txt", "theirs\n");
+
+    worker.apply(ApplyMode::Full);
+
+    let seen = take(&log);
+    let Some(Seen::Error(summary, body)) = seen.get(6) else {
+        panic!("expected the caveat in {seen:?}");
+    };
+    assert_eq!(summary, "Update applied with a caveat");
+    assert!(body.contains("could not be pushed to origin"), "{body}");
+    assert_eq!(seen, applied(seen[6].clone()));
+    assert_eq!(main_lock(&worker), updated_lock_hash(&worker));
+    assert_eq!(origin_main(&origin), theirs);
+    assert_eq!(s.home_profile(), s.store.join("home-new"));
+}
+
+/// Both sides committed: nothing to fast-forward, so the check is local.
+#[test]
+fn a_diverged_remote_leaves_the_check_local() {
+    let (mut worker, _log, _repo) = fake_worker("e2e-diverged");
+    let s = StandIns::new(&worker);
+    let origin = add_origin(&worker);
+    s.knob("update.lock", UPDATED_LOCK);
+    push_from_another_host(&origin, "other.txt", "theirs\n");
+    std::fs::write(worker.cfg.flake.join("mine.txt"), "mine\n").unwrap();
+    commit_all(&worker.cfg.flake, "committed here");
+
+    worker.check(Trigger::Manual);
+
+    let pending = pending_of(&worker);
+    assert_eq!(s.count("nix flake update"), 1);
+    assert_eq!(pending.adopted, None);
+    assert_eq!(pending.main_rev, main_rev(&worker));
+    assert_eq!(pending.lock_hash, updated_lock_hash(&worker));
+}
+
+/// Local commits the remote does not have yet are not a reason to adopt
+/// anything either.
+#[test]
+fn a_remote_that_is_behind_leaves_the_check_local() {
+    let (mut worker, _log, _repo) = fake_worker("e2e-behind");
+    let s = StandIns::new(&worker);
+    add_origin(&worker);
+    s.knob("update.lock", UPDATED_LOCK);
+    std::fs::write(worker.cfg.flake.join("mine.txt"), "mine\n").unwrap();
+    commit_all(&worker.cfg.flake, "committed here");
+
+    worker.check(Trigger::Manual);
+
+    assert_eq!(s.count("nix flake update"), 1);
+    assert_eq!(pending_of(&worker).adopted, None);
+}
+
+/// Offline: the fetch fails, and with nothing fetched before, the check
+/// is today's local one -- not a failure.
+#[test]
+fn an_unreachable_remote_leaves_the_check_local() {
+    let (mut worker, log, _repo) = fake_worker("e2e-unreachable");
+    let s = StandIns::new(&worker);
+    let nowhere = worker.cfg.flake.parent().unwrap().join("nowhere.git");
+    git::git(
+        &worker.cfg.flake,
+        &["remote", "add", "origin", nowhere.to_str().unwrap()],
+    )
+    .unwrap();
+    s.knob("update.lock", UPDATED_LOCK);
+
+    worker.check(Trigger::Manual);
+
+    assert!(take(&log).contains(&Seen::UpdatesAvailable { built: false }));
+    assert!(worker.last_error.is_none());
+    assert_eq!(s.count("nix flake update"), 1);
+    assert_eq!(pending_of(&worker).adopted, None);
+}
+
+/// Offline after a fetch that saw the remote move: what was fetched is
+/// still the remote's lock, and adopting it beats minting a second one.
+#[test]
+fn an_unreachable_remote_still_offers_what_was_last_fetched() {
+    let (mut worker, _log, _repo) = fake_worker("e2e-offline-fetched");
+    let s = StandIns::new(&worker);
+    let origin = add_origin(&worker);
+    s.knob("update.lock", UPDATED_LOCK);
+    let pushed = push_from_another_host(&origin, "flake.lock", UPDATED_LOCK);
+    git::git(&worker.cfg.flake, &["fetch", "-q", "origin"]).unwrap();
+    let nowhere = worker.cfg.flake.parent().unwrap().join("nowhere.git");
+    git::git(
+        &worker.cfg.flake,
+        &["remote", "set-url", "origin", nowhere.to_str().unwrap()],
+    )
+    .unwrap();
+
+    worker.check(Trigger::Manual);
+
+    assert_eq!(s.count("nix flake"), 0);
+    assert_eq!(
+        pending_of(&worker).adopted.as_deref(),
+        Some(pushed.as_str())
+    );
+}
+
+/// The same remote commit is the same update: a scheduled re-check leaves
+/// it built and says nothing, as for a lock bump of our own.
+#[test]
+fn a_re_check_of_an_adopted_update_is_unchanged_and_keeps_the_build() {
+    let (mut worker, log, _repo) = fake_worker("e2e-adopt-unchanged");
+    let s = StandIns::new(&worker);
+    let origin = add_origin(&worker);
+    s.knob("update.lock", UPDATED_LOCK);
+    push_from_another_host(&origin, "flake.lock", UPDATED_LOCK);
+    worker.check(Trigger::Manual);
+    worker.build(Trigger::Manual);
+    let before = pending_of(&worker);
+    assert!(before.built());
+    assert!(before.adopted.is_some());
+    let dry_runs = s.count("nix build --dry-run");
+    take(&log);
+
+    worker.check(Trigger::Scheduled);
+
+    assert_eq!(
+        take(&log),
+        vec![
+            Seen::State("Checking"),
+            Seen::ClearStatus,
+            Seen::ClearFailure,
+            Seen::HasError(false),
+            Seen::State("UpdatesAvailable"),
+        ]
+    );
+    assert_eq!(pending_of(&worker), before);
+    assert!(worker.cfg.result_system().exists());
+    assert_eq!(s.count("nix build --dry-run"), dry_runs);
+
+    // And it survives a restart, worktree and all.
+    let (mut worker, log) = restart(&worker);
+    worker.restore();
+    assert_eq!(take(&log), vec![Seen::State("UpdatesAvailable")]);
+    assert_eq!(pending_of(&worker), before);
+}
+
+/// A remote commit that changed only the configuration carries `main`'s
+/// own lock, so once a later check has reset the worktree the lock alone
+/// would still pass for the update. The apply is refused before anything
+/// is escalated.
+#[test]
+fn an_adopted_update_whose_worktree_was_reset_is_refused_before_the_helper() {
+    let (mut worker, log, _repo) = fake_worker("e2e-adopt-reset");
+    let s = StandIns::new(&worker);
+    let origin = add_origin(&worker);
+    push_from_another_host(&origin, "configuration.nix", "{ }\n");
+    worker.check(Trigger::Manual);
+    assert!(pending_of(&worker).adopted.is_some());
+    worker.build(Trigger::Manual);
+    assert!(pending_of(&worker).built());
+    git::ensure_worktree(
+        &worker.cfg.flake,
+        &worker.cfg.worktree(),
+        &worker.cfg.branch,
+        &worker.cfg.main_branch,
+    )
+    .unwrap();
+    take(&log);
+
+    worker.apply(ApplyMode::Full);
+
+    assert!(take(&log).contains(&Seen::Error(
+        "Update no longer applies".into(),
+        "The checked lock file is gone from the worktree; run Check for updates again.".into()
+    )));
+    assert_eq!(s.count("run0"), 0);
+}
+
+/// A quiet retry puts an adopted update back on its commit, not just its
+/// lock back on `main`: the check that failed reset the worktree onto
+/// `main` first. Here the remote has gone, so the check was a local one.
+#[test]
+fn a_rate_limited_check_keeps_an_adopted_update() {
+    let (mut worker, _log, _repo) = fake_worker("e2e-adopt-rate-limit");
+    let s = StandIns::new(&worker);
+    let origin = add_origin(&worker);
+    s.knob("update.lock", UPDATED_LOCK);
+    let pushed = push_from_another_host(&origin, "other.txt", "theirs\n");
+    worker.check(Trigger::Manual);
+    let before = pending_of(&worker);
+    assert_eq!(before.adopted.as_deref(), Some(pushed.as_str()));
+    git::git(&worker.cfg.flake, &["remote", "remove", "origin"]).unwrap();
+    s.knob(
+        "update.fail",
+        "error: unable to download: HTTP error 403 (API rate limit exceeded)\n",
+    );
+
+    worker.check(Trigger::Scheduled);
+
+    assert_eq!(pending_of(&worker), before);
+    assert_eq!(
+        git::rev_parse(&worker.cfg.worktree(), "HEAD").unwrap(),
+        pushed
+    );
+    assert!(worker.cfg.state_file().exists());
+}

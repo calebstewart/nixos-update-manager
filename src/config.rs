@@ -83,6 +83,20 @@ pub struct Args {
     #[arg(long, env = "NIXOS_UPDATE_AUTO_BUILD")]
     auto_build: bool,
 
+    /// Git remote a check fetches the main branch from first. When the
+    /// remote's main branch is ahead and fast-forwards from the local one,
+    /// that is the update, and no `nix flake update` runs. An empty name
+    /// turns fetching off; a remote the checkout does not have, or one that
+    /// cannot be reached, leaves the check local.
+    #[arg(long, env = "NIXOS_UPDATE_REMOTE", default_value = "origin")]
+    remote: String,
+
+    /// After a successful apply has merged the update, push the main branch
+    /// to --remote, fast-forward only. A failed push is a caveat on the
+    /// "Update applied" notification.
+    #[arg(long, env = "NIXOS_UPDATE_AUTO_PUSH")]
+    auto_push: bool,
+
     /// Flake input whose movement alone is not worth a notification,
     /// repeatable: one you develop yourself and commit to all day. It is
     /// still updated, checked and (with --auto-build) built, and the tray
@@ -171,6 +185,11 @@ pub struct Config {
     pub auto_build: bool,
     /// Inputs whose movement alone a scheduled check does not announce.
     pub quiet_inputs: Vec<String>,
+    /// The remote a check fetches from and an apply pushes to; None checks
+    /// locally only.
+    pub remote: Option<String>,
+    /// Push the main branch to `remote` after an apply merges the update.
+    pub auto_push: bool,
 }
 
 /// Find the review dialog next to our own executable.
@@ -216,6 +235,16 @@ impl Args {
                  a different branch from the one it is merged into",
                 self.branch
             );
+        }
+
+        let remote = Some(self.remote.trim().to_string()).filter(|r| !r.is_empty());
+        if let Some(remote) = &remote {
+            // It reaches `git fetch` and `git push` as an argument.
+            if remote.starts_with('-') {
+                bail!("--remote '{remote}' is not a remote name");
+            }
+        } else if self.auto_push {
+            bail!("--auto-push needs a --remote to push to");
         }
 
         let home = std::env::var("HOME").context("HOME is not set")?;
@@ -270,6 +299,8 @@ impl Args {
             check_interval: self.check_interval,
             auto_build: self.auto_build,
             quiet_inputs: quiet_inputs(self.quiet_input),
+            remote,
+            auto_push: self.auto_push,
         })
     }
 }
@@ -562,6 +593,69 @@ mod tests {
             std::env::set_var("HOME", "/tmp");
         }
         assert_eq!(args.resolve().unwrap().main_branch, "trunk");
+    }
+
+    fn resolved(extra: &[&str]) -> Result<Config> {
+        let mut argv = vec![
+            "nixos-update-manager",
+            "--flake",
+            "/x",
+            "--host",
+            "h",
+            "--user",
+            "u",
+            "--cache-dir",
+            "/tmp/x",
+        ];
+        argv.extend_from_slice(extra);
+        if std::env::var_os("HOME").is_none() {
+            std::env::set_var("HOME", "/tmp");
+        }
+        Args::parse_from(argv).resolve()
+    }
+
+    /// Fetching is on by default, from `origin`; an empty name turns it off.
+    #[test]
+    fn the_remote_defaults_to_origin_and_an_empty_one_is_none() {
+        let _guard = crate::test_support::env_lock();
+        let cfg = resolved(&[]).unwrap();
+        assert_eq!(cfg.remote.as_deref(), Some("origin"));
+        assert!(!cfg.auto_push);
+        assert_eq!(
+            resolved(&["--remote", "upstream"])
+                .unwrap()
+                .remote
+                .as_deref(),
+            Some("upstream")
+        );
+        assert_eq!(resolved(&["--remote", ""]).unwrap().remote, None);
+        assert!(resolved(&["--auto-push"]).unwrap().auto_push);
+    }
+
+    /// Pushing with nowhere to push to is a configuration error, not a
+    /// caveat on every apply; and a name that git would read as an option is
+    /// refused before it reaches `git fetch`.
+    #[test]
+    fn auto_push_needs_a_remote_and_the_remote_must_be_a_name() {
+        let _guard = crate::test_support::env_lock();
+        let err = resolved(&["--remote", "", "--auto-push"]).unwrap_err();
+        assert!(format!("{err:#}").contains("--auto-push"), "{err:#}");
+        let err = resolved(&["--remote=--upload-pack=x"]).unwrap_err();
+        assert!(format!("{err:#}").contains("--remote"), "{err:#}");
+    }
+
+    /// Both have an environment equivalent, like every other flag.
+    #[test]
+    fn remote_and_auto_push_read_the_environment() {
+        let _guard = crate::test_support::env_lock();
+        std::env::set_var("NIXOS_UPDATE_REMOTE", "upstream");
+        std::env::set_var("NIXOS_UPDATE_AUTO_PUSH", "true");
+        let cfg = resolved(&[]);
+        std::env::remove_var("NIXOS_UPDATE_REMOTE");
+        std::env::remove_var("NIXOS_UPDATE_AUTO_PUSH");
+        let cfg = cfg.unwrap();
+        assert_eq!(cfg.remote.as_deref(), Some("upstream"));
+        assert!(cfg.auto_push);
     }
 
     /// There is no sensible default for the checkout, so the daemon refuses
