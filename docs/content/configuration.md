@@ -257,6 +257,24 @@ path, so it does not depend on the unit's `PATH`. The Claude entry opens an
 interactive session rooted in the flake checkout with the report already
 submitted as its first prompt.
 
+On the [Strata](#strata) frontend *Troubleshoot with Claude* does something
+else: it runs `strata agent spawn` (resolved from `PATH`, so it matches the
+running Strata) with the flake checkout as its working directory, and the
+failure report goes into the prompt itself, below a short preamble that asks for
+the cause and a proposed fix and says not to apply the update. The agent is
+titled `NixOS update failed: <operation>` and works on a branch named
+`troubleshoot-<operation>-<MMDD>`. The entry is shown whenever a failure is
+recorded, since it needs no terminal. If `strata` is missing or fails, the
+terminal session above is used instead, and with no terminal either you get an
+error notification. *Open failure report* still needs a terminal. The tray
+frontend always opens the terminal session.
+
+The agent works in a new worktree and branch (`<checkout>-wt/troubleshoot-…`),
+never in your checkout. A fix it writes lands on that branch, and you merge it
+(`strata agent merge`, or by hand) before the daemon's next check sees it, since
+the daemon builds from committed `main`. Each click also leaves a worktree
+behind until you close or discard the agent.
+
 ## Icons and colours
 
 The daemon ships its own icons and looks up no freedesktop icon names at all,

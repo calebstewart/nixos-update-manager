@@ -1361,7 +1361,7 @@ impl Worker {
         };
 
         let result = troubleshoot::write(&self.cfg, report)
-            .and_then(|path| troubleshoot::launch(&self.cfg, action, &path));
+            .and_then(|path| troubleshoot::open(&self.cfg, action, report, &path));
         if let Err(err) = result {
             log::error!("troubleshoot failed: {err:#}");
             // Plain error(): offering to troubleshoot the troubleshooter is

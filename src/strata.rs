@@ -76,8 +76,11 @@ pub const ABSENT_GRACE: Duration = Duration::from_secs(10);
 pub struct View {
     pub state: State,
     pub has_error: bool,
-    /// False when no terminal is configured: no report rows, as in the tray.
-    pub troubleshoot_available: bool,
+    /// False when no terminal is configured: no "Open failure report" row, as
+    /// in the tray. "Troubleshoot with Claude" does not need one here -- it
+    /// starts a hosted agent, and with no terminal to fall back to a failed
+    /// spawn is reported in a notification.
+    pub report_available: bool,
     /// False when no review dialog was found: no Review row, as in the tray.
     pub review_available: bool,
     /// The last `UpToDate`'s time, remembered so Checking and the Check row
@@ -86,11 +89,11 @@ pub struct View {
 }
 
 impl View {
-    pub fn new(troubleshoot_available: bool, review_available: bool) -> Self {
+    pub fn new(report_available: bool, review_available: bool) -> Self {
         Self {
             state: State::Idle,
             has_error: false,
-            troubleshoot_available,
+            report_available,
             review_available,
             last_checked: None,
         }
@@ -103,10 +106,10 @@ impl View {
         self.state = state;
     }
 
-    /// The tray's rule: a recorded failure takes over from a pending update
-    /// only when there is a terminal to open its report in.
+    /// A recorded failure takes over from a pending update, as in the tray.
+    /// Unlike the tray, it does not wait for a terminal: see `report_available`.
     fn troubleshootable(&self) -> bool {
-        self.has_error && self.troubleshoot_available
+        self.has_error
     }
 }
 
@@ -214,7 +217,12 @@ pub fn rows(view: &View) -> Vec<Row> {
         // Check is the manual re-poll.
         State::Blocked { .. } => {}
         State::Building(_) => return vec![Row::Cancel],
-        _ if view.troubleshootable() => rows.extend([Row::Report, Row::Troubleshoot]),
+        _ if view.troubleshootable() => {
+            if view.report_available {
+                rows.push(Row::Report);
+            }
+            rows.push(Row::Troubleshoot);
+        }
         State::UpdatesAvailable(pending) => {
             if view.review_available {
                 rows.push(Row::Review);
@@ -1236,9 +1244,13 @@ mod tests {
 
         // What the daemon cannot offer is not a row.
         let mut bare = View::new(false, false);
-        bare.has_error = true;
         bare.set_state(State::UpdatesAvailable(pending(false)));
         assert_eq!(ids(&bare), ["build", "check"]);
+
+        // No terminal drops the report row only: the Claude row starts a
+        // hosted agent and does not need one.
+        bare.has_error = true;
+        assert_eq!(ids(&bare), ["troubleshoot", "check"]);
     }
 
     #[test]

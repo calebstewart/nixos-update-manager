@@ -127,8 +127,109 @@ pub fn write(cfg: &Config, report: &ErrorReport) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// The Strata CLI, resolved from PATH: it has to be the one that matches the
+/// running Strata, so unlike Claude it is not pinned to a store path.
+const STRATA: &str = "strata";
+
+/// Open a written report. "Open failure report" always goes to the terminal.
+/// "Troubleshoot with Claude" on the Strata frontend starts a hosted agent
+/// first, and falls back to the terminal session if that cannot be done -- so
+/// with no terminal either, the error that reaches the caller is the one that
+/// becomes the notification.
+pub fn open(cfg: &Config, action: Action, report: &ErrorReport, path: &Path) -> Result<()> {
+    if action == Action::Claude && cfg.frontend.is_strata() {
+        let spawn = || {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            spawn_agent(STRATA, cfg, report, &text)
+        };
+        return spawn_or_terminal(spawn, || launch(cfg, action, path));
+    }
+    launch(cfg, action, path)
+}
+
+/// The fallback order, apart from the processes: the agent first, the
+/// terminal if it failed, and both failures in the error if that fails too.
+fn spawn_or_terminal(
+    spawn: impl FnOnce() -> Result<()>,
+    terminal: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let Err(spawn_err) = spawn() else {
+        return Ok(());
+    };
+    log::warn!("could not start a Strata agent ({spawn_err:#}); trying the terminal");
+    terminal().map_err(|err| err.context(format!("the Strata agent failed too: {spawn_err:#}")))
+}
+
+/// The word an operation goes by in an agent's title and branch name.
+fn slug(op: Operation) -> &'static str {
+    match op {
+        Operation::Check => "check",
+        Operation::Build => "build",
+        Operation::Apply(_) => "apply",
+    }
+}
+
+/// `strata agent spawn`'s arguments. `--name` is `troubleshoot-<operation>-MMDD`
+/// (Strata adds `-2`, `-3` for a taken one), and the prompt follows `--` so a
+/// report that starts with a dash is never read as a flag.
+fn agent_argv(op: Operation, mmdd: &str, prompt: String) -> Vec<String> {
+    let slug = slug(op);
+    vec![
+        "agent".to_string(),
+        "spawn".to_string(),
+        "--title".to_string(),
+        format!("NixOS update failed: {slug}"),
+        "--name".to_string(),
+        format!("troubleshoot-{slug}-{mmdd}"),
+        "--".to_string(),
+        prompt,
+    ]
+}
+
+/// The first prompt of the hosted agent. The report is inline: the agent has
+/// no `--add-dir`, and reading the cache directory would wait on a permission
+/// prompt.
+fn agent_prompt(report_text: &str) -> String {
+    format!(
+        "A nixos-update-manager daemon build, apply or check of a flake update failed in \
+         this NixOS configuration. The daemon's failure report is below: the error, \
+         git status, the branch revs and the daemon's journal, as of when you were \
+         asked.\n\nFind the cause and propose a fix. Don't apply the update or run \
+         switch-to-configuration; the daemon does that.\n\n{report_text}"
+    )
+}
+
+/// Run `<program> agent spawn` with the flake checkout as its working
+/// directory -- Strata picks the repository, and so the project, from there.
+fn spawn_agent(program: &str, cfg: &Config, report: &ErrorReport, text: &str) -> Result<()> {
+    if !cfg.flake.is_dir() {
+        bail!("flake checkout {} does not exist", cfg.flake.display());
+    }
+    let mmdd = chrono::Local::now().format("%m%d").to_string();
+    let argv = agent_argv(report.operation, &mmdd, agent_prompt(text));
+    log::info!(
+        "starting a Strata agent: {program} {:?}",
+        &argv[..argv.len() - 1]
+    );
+    let output = Command::new(program)
+        .args(&argv)
+        .current_dir(&cfg.flake)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("failed to run {program}"))?;
+    if !output.status.success() {
+        bail!(
+            "{program} agent spawn failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 /// Open a written report, in a terminal of its own.
-pub fn launch(cfg: &Config, action: Action, report: &Path) -> Result<()> {
+fn launch(cfg: &Config, action: Action, report: &Path) -> Result<()> {
     let terminal = cfg
         .terminal
         .as_ref()
@@ -388,6 +489,111 @@ mod tests {
         let prompt = argv.len() - 1;
         assert_eq!(separator, prompt - 1, "the prompt must follow -- directly");
         assert!(argv[prompt].contains("/tmp/report.md"));
+    }
+
+    #[test]
+    fn agent_spawn_argv_names_the_operation_and_ends_with_the_prompt() {
+        let argv = agent_argv(Operation::Build, "1227", "P".to_string());
+        assert_eq!(
+            argv,
+            [
+                "agent",
+                "spawn",
+                "--title",
+                "NixOS update failed: build",
+                "--name",
+                "troubleshoot-build-1227",
+                "--",
+                "P"
+            ]
+        );
+        let apply = agent_argv(Operation::Apply(ApplyMode::HomeOnly), "0101", String::new());
+        assert_eq!(apply[5], "troubleshoot-apply-0101");
+    }
+
+    #[test]
+    fn agent_prompt_carries_the_report_after_the_preamble() {
+        let prompt = agent_prompt("# nixos-update-manager failure\n\nboom");
+        assert!(prompt.starts_with("A nixos-update-manager daemon"));
+        assert!(prompt.contains("Don't apply the update or run switch-to-configuration"));
+        assert!(prompt.ends_with("# nixos-update-manager failure\n\nboom"));
+    }
+
+    /// Runs a stand-in for `strata` that records its argv and cwd.
+    #[test]
+    fn spawn_runs_strata_in_the_checkout_with_the_report_inline() {
+        let dir = crate::test_support::scratch_dir("troubleshoot-spawn");
+        let flake = dir.join("flake");
+        std::fs::create_dir_all(&flake).unwrap();
+        let log = dir.join("log");
+        let fake = dir.join("strata");
+        crate::test_support::write_executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\npwd > {log}\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done >> {log}\n",
+                log = log.display()
+            ),
+        );
+        let mut cfg = cfg();
+        cfg.flake = flake.clone();
+        cfg.frontend = crate::config::Frontend::Strata;
+        let report = ErrorReport::new(Operation::Check, "boom".to_string());
+        spawn_agent(fake.to_str().unwrap(), &cfg, &report, "REPORT-TEXT").unwrap();
+
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(
+            std::fs::canonicalize(lines[0]).unwrap(),
+            std::fs::canonicalize(&flake).unwrap()
+        );
+        assert_eq!(&lines[1..3], ["agent", "spawn"]);
+        assert!(logged.contains("NixOS update failed: check"));
+        assert!(logged.contains("REPORT-TEXT"));
+
+        // A non-zero exit is an error carrying strata's stderr.
+        let failing = dir.join("strata-fails");
+        crate::test_support::write_executable(&failing, "#!/bin/sh\necho nope >&2\nexit 3\n");
+        let err = spawn_agent(failing.to_str().unwrap(), &cfg, &report, "x").unwrap_err();
+        assert!(format!("{err:#}").contains("nope"), "{err:#}");
+        // A missing binary is one too.
+        assert!(spawn_agent("/nonexistent/strata", &cfg, &report, "x").is_err());
+    }
+
+    #[test]
+    fn fallback_goes_agent_then_terminal_then_error() {
+        use std::cell::Cell;
+        let terminal_ran = Cell::new(false);
+        // Agent works: the terminal is never touched.
+        spawn_or_terminal(
+            || Ok(()),
+            || {
+                terminal_ran.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!terminal_ran.get());
+        // Agent fails: the terminal runs.
+        spawn_or_terminal(
+            || Err(anyhow!("no strata")),
+            || {
+                terminal_ran.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(terminal_ran.get());
+        // Both fail: the error names both.
+        let err = spawn_or_terminal(
+            || Err(anyhow!("no strata")),
+            || Err(anyhow!("no terminal is configured")),
+        )
+        .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("no strata") && text.contains("no terminal"),
+            "{text}"
+        );
     }
 
     #[test]
