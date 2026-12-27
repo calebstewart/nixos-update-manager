@@ -10,7 +10,7 @@ mod system_unit;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -1572,29 +1572,44 @@ impl Worker {
     /// be stopped before it returns, in which case the outcome is lost here
     /// and reported by `restore()` when the new daemon comes up.
     ///
+    /// Its output goes to a file, not back to this process (`--pipe`). The
+    /// `systemd-run` client holding the read end of a pipe is a child of
+    /// this daemon, in this unit's cgroup, so it is killed along with the
+    /// daemon. sd-switch's next write after the stop then failed with EPIPE.
+    /// sd-switch panicked on it, and the restart it was about to do never
+    /// happened. The VM test (#15) caught this: the daemon stayed stopped.
+    /// The file outlives both processes, and a failure quotes its tail.
+    ///
     /// `systemd-run` is resolved from PATH, not the wrapper, for the same
     /// reason `run0` is: it has to match the running systemd. The unit gets
     /// the user manager's environment, which on NixOS carries the profile
     /// PATH the script needs for `nix-env`, `nix` and `systemctl`.
     fn run_home_activation(&self, home_path: &Path) -> Result<()> {
-        let output = Command::new(systemd_run())
+        let log = self.cfg.home_activation_log();
+        // `%` starts a unit specifier; anything else in the path is literal.
+        let target = log.display().to_string().replace('%', "%%");
+        let status = Command::new(systemd_run())
             .args([
                 "--user",
                 "--wait",
-                "--pipe",
                 "--collect",
                 "--quiet",
                 "--unit=nixos-update-manager-activate",
                 "--description=nixos-update-manager home activation",
             ])
+            .arg(format!("--property=StandardOutput=truncate:{target}"))
+            .arg("--property=StandardError=inherit")
             .arg(home_path.join("activate"))
-            .output()
+            .stdin(Stdio::null())
+            .status()
             .context("failed to run home activation")?;
-        if !output.status.success() {
+        if !status.success() {
+            let output = std::fs::read_to_string(&log).unwrap_or_default();
             bail!(
                 "home activation failed (retry an apply that includes home; completed \
-                 parts are skipped):\n{}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                 parts are skipped). The last lines of {}:\n{}",
+                log.display(),
+                tail(output.trim(), 40)
             );
         }
         Ok(())
