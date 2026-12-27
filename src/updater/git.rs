@@ -121,17 +121,21 @@ pub fn blob_at(repo: &Path, rev: &str, path: &str) -> Result<String> {
 }
 
 /// The currently checked-out branch of `repo`, or None when detached.
+///
+/// The bare branch name. `symbolic-ref --short` is not used: it prints
+/// `heads/<name>` when a tag of the same name exists, so the name would not
+/// match the branch it is compared against.
 pub fn current_branch(repo: &Path) -> Result<Option<String>> {
     let output = Command::new("git")
         .arg("-C")
         .arg(repo)
-        .args(["symbolic-ref", "--short", "-q", "HEAD"])
+        .args(["symbolic-ref", "-q", "HEAD"])
         .output()
         .context("failed to run git symbolic-ref")?;
     if output.status.success() {
-        Ok(Some(
-            String::from_utf8_lossy(&output.stdout).trim().to_string(),
-        ))
+        let full = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let name = full.strip_prefix("refs/heads/").unwrap_or(&full);
+        Ok(Some(name.to_string()))
     } else {
         Ok(None)
     }
@@ -430,6 +434,32 @@ pub(crate) mod tests {
         assert_eq!(
             rev_parse(&repo, "trunk").unwrap(),
             rev_parse(&repo, "nixos-update").unwrap()
+        );
+    }
+
+    /// A tag named like the main branch must not hide that the branch is
+    /// checked out: `symbolic-ref --short` would give `heads/trunk` here.
+    #[test]
+    fn merge_back_fast_forwards_a_checked_out_main_branch_under_a_same_named_tag() {
+        let repo = scratch_repo_on("trunk-tag", "trunk");
+        configure_identity(&repo);
+        git(&repo, &["tag", "trunk"]).unwrap();
+        assert_eq!(current_branch(&repo).unwrap().as_deref(), Some("trunk"));
+
+        let wt = repo.parent().unwrap().join("worktree");
+        ensure_worktree(&repo, &wt, "nixos-update", "trunk").unwrap();
+        std::fs::write(wt.join("flake.lock"), "checked\n").unwrap();
+        commit_lock(&wt).unwrap();
+
+        merge_back(&repo, "nixos-update", "trunk").unwrap();
+        assert_eq!(
+            rev_parse(&repo, &branch_ref("trunk")).unwrap(),
+            rev_parse(&repo, &branch_ref("nixos-update")).unwrap()
+        );
+        // The fast-forward path also moves the working tree.
+        assert_eq!(
+            std::fs::read_to_string(repo.join("flake.lock")).unwrap(),
+            "checked\n"
         );
     }
 
