@@ -164,9 +164,11 @@ exec "$1"
 
 /// The new home generation's `activate`: points the home profile at
 /// itself, and records which lock the main branch carried when it ran -- the
-/// merge has to have happened by then.
+/// merge has to have happened by then. `activate.fail` makes it fail
+/// before switching the profile, with that file as its stderr.
 const ACTIVATE: &str = r#"#!/bin/sh
 echo "activate main-lock=$(git -C '@FLAKE@' show '@MAIN@':flake.lock)" >> '@D@/calls'
+if [ -f '@D@/activate.fail' ]; then cat '@D@/activate.fail' >&2; exit 1; fi
 ln -sfn '@STORE@/home-new' '@STATE@/nix/profiles/home-manager'
 "#;
 
@@ -2225,4 +2227,201 @@ fn an_unbuilt_adopted_update_whose_worktree_was_reset_is_discarded_on_restore() 
 
     assert!(matches!(worker.state, State::Idle));
     assert!(!worker.cfg.state_file().exists());
+}
+
+// A partial apply that got past the merge (#31).
+
+/// What a failed apply shows: the banner, the failure, the update kept.
+fn apply_failed() -> Vec<Seen> {
+    vec![
+        Seen::ClearPending,
+        Seen::State("Applying"),
+        Seen::Status("Applying updates".into()),
+        Seen::ClearStatus,
+        Seen::HasError(true),
+        Seen::Failure("Apply failed".into()),
+        Seen::State("UpdatesAvailable"),
+    ]
+}
+
+/// A worker whose `mode` apply switched the system and merged the lock,
+/// then failed in home activation. The knob is gone again, so the next
+/// activation succeeds.
+fn half_applied(name: &str, mode: ApplyMode) -> (Worker, Log, StandIns) {
+    let (mut worker, log, s) = built(name);
+    let lock = pending_of(&worker).lock_hash;
+    s.knob("activate.fail", "error: activation failed\n");
+
+    worker.apply(mode);
+
+    assert_eq!(take(&log), apply_failed());
+    assert_eq!(main_lock(&worker), lock, "the merge precedes activation");
+    assert_eq!(s.home_profile(), s.store.join("home-old"));
+    assert!(worker.cfg.state_file().exists());
+    std::fs::remove_file(s.dir.join("activate.fail")).unwrap();
+    (worker, log, s)
+}
+
+#[test]
+fn a_home_activation_that_fails_after_the_merge_is_resumed_by_a_retry() {
+    let (mut worker, log, s) = half_applied("e2e-partial-retry", ApplyMode::Full);
+
+    worker.apply(ApplyMode::Full);
+
+    assert_eq!(
+        take(&log),
+        applied(Seen::Info("Update applied".into(), SUMMARY.into()))
+    );
+    assert_eq!(s.count("helper"), 1, "the switch is not repeated");
+    assert_eq!(s.count("systemd-run"), 2);
+    assert_eq!(s.home_profile(), s.store.join("home-new"));
+    assert_eq!(main_lock(&worker), updated_lock_hash(&worker));
+    assert!(!worker.cfg.state_file().exists());
+}
+
+/// `boot` leaves the running system alone, so the OS half is recognised by
+/// the profile alone.
+#[test]
+fn a_home_and_boot_apply_whose_home_failed_is_resumed_by_a_retry() {
+    let (mut worker, log, s) = half_applied("e2e-partial-boot", ApplyMode::HomeAndBoot);
+
+    worker.apply(ApplyMode::HomeAndBoot);
+
+    assert_eq!(
+        take(&log),
+        applied(Seen::Info(
+            "Update applied".into(),
+            format!("{SUMMARY}. The system generation takes effect on the next boot."),
+        ))
+    );
+    assert_eq!(s.count("helper"), 1, "the boot entry is not set again");
+    assert_eq!(s.home_profile(), s.store.join("home-new"));
+}
+
+#[test]
+fn a_home_activation_that_fails_after_the_merge_is_resumed_after_a_restart() {
+    let (worker, _log, s) = half_applied("e2e-partial-restart", ApplyMode::Full);
+    let before = pending_of(&worker);
+    let (mut worker, log) = restart(&worker);
+
+    worker.restore();
+
+    assert_eq!(take(&log), vec![Seen::State("UpdatesAvailable")]);
+    assert_eq!(pending_of(&worker).system_path, before.system_path);
+    assert!(pending_of(&worker).built());
+
+    worker.apply(ApplyMode::Full);
+
+    assert_eq!(
+        take(&log),
+        applied(Seen::Info("Update applied".into(), SUMMARY.into()))
+    );
+    assert_eq!(s.count("helper"), 1, "the switch is not repeated");
+    assert_eq!(s.home_profile(), s.store.join("home-new"));
+    assert!(!worker.cfg.state_file().exists());
+}
+
+/// After the merge `main`'s own lock is the update's, so a check finds
+/// nothing to bump. That is not "up to date" while home is still pending:
+/// the half-applied update stays, built, and the retry finishes it.
+#[test]
+fn a_check_after_a_partial_apply_keeps_the_update() {
+    let (mut worker, log, s) = half_applied("e2e-partial-check", ApplyMode::Full);
+    let before = pending_of(&worker);
+
+    worker.check(Trigger::Scheduled);
+
+    assert_eq!(
+        take(&log),
+        vec![
+            Seen::State("Checking"),
+            Seen::ClearStatus,
+            Seen::ClearFailure,
+            Seen::HasError(false),
+            Seen::State("UpdatesAvailable"),
+        ]
+    );
+    let after = pending_of(&worker);
+    assert!(after.built());
+    assert_eq!(after.main_rev, before.main_rev);
+    assert_eq!(after.lock_hash, before.lock_hash);
+    assert!(worker.cfg.result_system().exists());
+
+    worker.apply(ApplyMode::Full);
+
+    assert_eq!(
+        take(&log),
+        applied(Seen::Info("Update applied".into(), SUMMARY.into()))
+    );
+    assert_eq!(s.home_profile(), s.store.join("home-new"));
+}
+
+/// The merge is the one move of `main` a retry forgives. A commit on top of
+/// it is still a stale update, refused before anything runs.
+#[test]
+fn main_moving_past_a_partial_merge_is_still_stale() {
+    let (mut worker, log, s) = half_applied("e2e-partial-moved", ApplyMode::Full);
+    std::fs::write(worker.cfg.flake.join("other.txt"), "moved\n").unwrap();
+    commit_all(&worker.cfg.flake, "main moves on");
+
+    worker.apply(ApplyMode::Full);
+
+    assert!(take(&log).contains(&Seen::Error(
+        "Update no longer applies".into(),
+        "main moved since the last check; run Check for updates again.".into()
+    )));
+    assert_eq!(s.count("systemd-run"), 1);
+    assert_eq!(s.home_profile(), s.store.join("home-old"));
+    assert!(!worker.cfg.state_file().exists());
+}
+
+#[test]
+fn main_moving_past_a_partial_merge_is_discarded_on_restore() {
+    let (worker, _log, _s) = half_applied("e2e-partial-moved-restore", ApplyMode::Full);
+    std::fs::write(worker.cfg.flake.join("other.txt"), "moved\n").unwrap();
+    commit_all(&worker.cfg.flake, "main moves on");
+    let (mut worker, log) = restart(&worker);
+
+    worker.restore();
+
+    assert_eq!(take(&log), Vec::<Seen>::new());
+    assert!(matches!(worker.state, State::Idle));
+    assert!(!worker.cfg.state_file().exists());
+}
+
+/// For an adopted update the merge fast-forwards `main` to the adopted
+/// commit, which is just as much the update's own.
+#[test]
+fn an_adopted_update_whose_home_failed_is_resumed_after_a_restart() {
+    let (mut worker, log, _repo) = fake_worker("e2e-partial-adopted");
+    let s = StandIns::new(&worker);
+    let origin = add_origin(&worker);
+    s.knob("update.lock", UPDATED_LOCK);
+    let adopted = push_from_another_host(&origin, "flake.lock", UPDATED_LOCK);
+    worker.check(Trigger::Manual);
+    worker.build(Trigger::Manual);
+    assert_eq!(
+        pending_of(&worker).adopted.as_deref(),
+        Some(adopted.as_str())
+    );
+    s.knob("activate.fail", "error: activation failed\n");
+    take(&log);
+
+    worker.apply(ApplyMode::Full);
+
+    assert_eq!(take(&log), apply_failed());
+    assert_eq!(main_rev(&worker), adopted);
+    std::fs::remove_file(s.dir.join("activate.fail")).unwrap();
+    let (mut worker, log) = restart(&worker);
+    worker.restore();
+    assert_eq!(take(&log), vec![Seen::State("UpdatesAvailable")]);
+
+    worker.apply(ApplyMode::Full);
+
+    assert_eq!(
+        take(&log),
+        applied(Seen::Info("Update applied".into(), SUMMARY.into()))
+    );
+    assert_eq!(s.count("helper"), 1);
+    assert_eq!(s.home_profile(), s.store.join("home-new"));
 }
