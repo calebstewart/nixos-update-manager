@@ -113,7 +113,15 @@
                 pkgs.writeText "nixos-update-apply@.service"
                   nixos.config.systemd.units."nixos-update-apply@.service".text;
               rules = pkgs.writeText "nixos-update-apply.rules" nixos.config.security.polkit.extraConfig;
+              # Both switch the system, so turning on system.autoUpgrade as
+              # well must warn -- and the host above, without it, must not.
+              ours = lib.any (lib.hasPrefix "services.nixos-update-manager and system.autoUpgrade");
+              withAutoUpgrade = nixos.extendModules {
+                modules = [ { system.autoUpgrade.enable = true; } ];
+              };
             in
+            assert !ours nixos.config.warnings;
+            assert ours withAutoUpgrade.config.warnings;
             pkgs.runCommand "nixos-update-manager-nixos-module" { } ''
               grep -qx 'ExecStart=.*/libexec/nixos-update-apply-unit %i' ${unit}
               grep -qx 'SuccessExitStatus=4' ${unit}

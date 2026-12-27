@@ -63,6 +63,15 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    # A warning, not an assertion: someone may deliberately let autoUpgrade
+    # apply a remote's commits while the daemon only reports.
+    warnings = lib.optional config.system.autoUpgrade.enable ''
+      services.nixos-update-manager and system.autoUpgrade are both on: both
+      switch the system, so updates the daemon builds can be overtaken by
+      autoUpgrade's own. Turn one off: system.autoUpgrade.enable = false, or
+      leave the NixOS module out.
+    '';
+
     # The unit is useless without polkit: only root could start it.
     security.polkit.enable = lib.mkDefault true;
 
