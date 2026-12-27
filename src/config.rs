@@ -220,6 +220,12 @@ pub struct Config {
     /// Push the main branch to `remote` after an apply merges the update.
     pub auto_push: bool,
     pub frontend: Frontend,
+    /// What the machine booted, which a kernel change is judged against
+    /// (#14). Always `/run/booted-system` in the daemon; a field rather than
+    /// a constant only so the tests can point it at a link tree of their own
+    /// without holding the environment lock. Not a flag: there is nothing
+    /// else it could sensibly be on a running system.
+    pub booted_system: PathBuf,
 }
 
 /// Find the review dialog next to our own executable.
@@ -332,6 +338,7 @@ impl Args {
             remote,
             auto_push: self.auto_push,
             frontend: self.frontend,
+            booted_system: PathBuf::from("/run/booted-system"),
         })
     }
 }

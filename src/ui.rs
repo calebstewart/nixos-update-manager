@@ -27,6 +27,13 @@ pub trait Ui {
     /// with the worker; a frontend only needs to know one exists.
     fn set_has_error(&self, has_error: bool);
 
+    /// Whether the system profile boots a different kernel than the one
+    /// running (#14): an applied update waits on a restart. A property beside
+    /// the state rather than a state of its own, since it can hold alongside
+    /// any of them; a frontend shows it on `UpToDate` and `Idle`, and lets a
+    /// pending update's own text win otherwise. Called only on a change.
+    fn set_restart_pending(&self, restart_pending: bool);
+
     /// The daemon is quitting. Called last, after every notification the
     /// worker owned has been taken down.
     fn shutdown(&self);

@@ -577,39 +577,16 @@ impl Notifier {
 
     /// The persistent "there is an update" notification, in the shape the
     /// update is in: unbuilt, with the plan and a "Build" action; or built,
-    /// with the closure summary and an "Apply now" action. Either action is
-    /// exactly what the tray entry of the same name sends. The action wait
+    /// with the closure summary and an "Apply now" action -- "Apply: system on
+    /// next boot" for an update that changes the kernel. Either action is
+    /// exactly what the tray's first entry for that stage sends. The action wait
     /// blocks, so the whole notification lives on its own short-lived thread.
     ///
     /// One update, one notification: showing the built shape closes the unbuilt
     /// one it supersedes, because both live in the same slot. Held back by the
     /// [`Gate`] until a server is on the bus.
     pub fn updates_available(&self, pending: &PendingUpdate, scheduled: bool) {
-        let built = pending.built();
-        let (summary, mut body, action_label) = if built {
-            (
-                "Update ready to apply",
-                format!(
-                    "{}\n{}",
-                    pending.summary.short(),
-                    pending.summary.breakdown()
-                ),
-                "Apply now",
-            )
-        } else {
-            let plan = pending
-                .plan
-                .map(|plan| plan.describe())
-                .unwrap_or_else(|| "Build plan unavailable".to_string());
-            (
-                "Updates available",
-                format!("{}\n{plan}", pending.summary.short()),
-                "Build",
-            )
-        };
-        if let Some(note) = pending.baseline_note() {
-            body = format!("{body}\n{note}");
-        }
+        let (summary, body, action_label, command) = offer(pending);
 
         let tx = self.tx.clone();
         let icons = self.icons.clone();
@@ -631,11 +608,6 @@ impl Notifier {
 
                 watch(&slot, epoch, &n, actions, |action| {
                     if action == "go" {
-                        let command = if built {
-                            Command::Apply(ApplyMode::Full)
-                        } else {
-                            Command::Build
-                        };
                         let _ = tx.send(command);
                     }
                 });
@@ -660,6 +632,49 @@ impl Notifier {
         self.pending.close();
         self.failure.close();
     }
+}
+
+/// The pending notification's summary, body, button label and the command
+/// that button sends, in the shape the update is in. The built shape's button
+/// applies [`PendingUpdate::default_mode`]: a full switch, or -- for an
+/// update that changes the kernel (#14) -- home now and the system on the
+/// next boot, which is then what its label says.
+fn offer(pending: &PendingUpdate) -> (&'static str, String, &'static str, Command) {
+    let (summary, mut body, label, command) = if pending.built() {
+        let mode = pending.default_mode();
+        let label = match mode {
+            ApplyMode::HomeAndBoot => "Apply: system on next boot",
+            _ => "Apply now",
+        };
+        (
+            "Update ready to apply",
+            format!(
+                "{}\n{}",
+                pending.summary.short(),
+                pending.summary.breakdown()
+            ),
+            label,
+            Command::Apply(mode),
+        )
+    } else {
+        let plan = pending
+            .plan
+            .map(|plan| plan.describe())
+            .unwrap_or_else(|| "Build plan unavailable".to_string());
+        (
+            "Updates available",
+            format!("{}\n{plan}", pending.summary.short()),
+            "Build",
+            Command::Build,
+        )
+    };
+    if pending.needs_restart() {
+        body.push_str("\nChanges the kernel: finishes after a restart.");
+    }
+    if let Some(note) = pending.baseline_note() {
+        body = format!("{body}\n{note}");
+    }
+    (summary, body, label, command)
 }
 
 /// What the worker asks of the desktop's notifications. [`Notifier`] is the
@@ -895,7 +910,43 @@ mod tests {
             plan: None,
             baseline: None,
             adopted: None,
+            restart_needed: false,
         }
+    }
+
+    /// One default everywhere (#14): a built update that changes the kernel
+    /// offers the next boot, says so on the button, and says why in the body.
+    #[test]
+    fn the_ready_offer_follows_the_updates_default_mode() {
+        let mut p = pending();
+        let (_, body, label, command) = offer(&p);
+        assert_eq!((label, command), ("Build", Command::Build));
+        assert!(!body.contains("kernel"));
+
+        // Unbuilt, a stale flag says nothing: there is no system to judge.
+        p.restart_needed = true;
+        assert!(!offer(&p).1.contains("kernel"));
+
+        p.system_path = Some("/nix/store/aaa".into());
+        p.home_path = Some("/nix/store/bbb".into());
+        let (summary, body, label, command) = offer(&p);
+        assert_eq!(summary, "Update ready to apply");
+        assert_eq!(
+            (label, command),
+            (
+                "Apply: system on next boot",
+                Command::Apply(ApplyMode::HomeAndBoot)
+            )
+        );
+        assert!(body.ends_with("\nChanges the kernel: finishes after a restart."));
+
+        p.restart_needed = false;
+        let (_, body, label, command) = offer(&p);
+        assert_eq!(
+            (label, command),
+            ("Apply now", Command::Apply(ApplyMode::Full))
+        );
+        assert!(!body.contains("kernel"));
     }
 
     #[test]

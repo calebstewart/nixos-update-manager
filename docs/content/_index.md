@@ -77,6 +77,12 @@ re-check that finds nothing new all leave it where it was.
   system and home profile: when they differ — a rollback, a commit you never
   switched to, a system built from uncommitted work — the tray and the
   notification say the update also carries or reverts other changes.
+- **Restarts, said up front.** After a build, the new system's kernel, initrd
+  and kernel modules are compared with what the machine booted. When they
+  differ, the notification, the review dialog and the menu say the update
+  finishes after a restart, and the one-click apply becomes *home now, system
+  on next boot*; the other modes stay a click away. Once applied, the tray says
+  a restart is pending until you reboot.
 - **Several hosts, one lock.** A check fetches `main` from `origin` first.
   When another host has already pushed an update that yours fast-forwards to,
   that commit is the update, and no `nix flake update` of its own runs. With

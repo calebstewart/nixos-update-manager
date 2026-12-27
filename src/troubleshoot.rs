@@ -476,6 +476,7 @@ mod tests {
             auto_push: false,
             quiet_inputs: Vec::new(),
             frontend: crate::config::Frontend::Tray,
+            booted_system: PathBuf::from("/run/booted-system"),
         }
     }
 

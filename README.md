@@ -66,6 +66,11 @@ finds nothing new, or a reboot leaves it where it was.
   uncommitted work never holds them up. Each check compares what `main` builds
   without the lock bump with what is running, and says so when the update also
   carries or reverts other changes (a rollback, an unswitched commit).
+- Restarts, said up front: after a build, the new system's kernel, initrd and
+  kernel modules are compared with what the machine booted. When they differ,
+  the notification, the review dialog and the menu say the update finishes
+  after a restart, and the one-click apply becomes *home now, system on next
+  boot*. Once applied, the tray says a restart is pending until you reboot.
 - Several hosts, one lock: a check fetches `main` from `origin` first, and
   when another host has already pushed an update that fast-forwards from
   yours, that commit is the update, with no `nix flake update` of its own.

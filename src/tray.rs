@@ -24,7 +24,26 @@ pub struct UpdateTray {
     /// False when no review dialog was found, in which case the Review entry
     /// has nothing to open and is never shown.
     review_available: bool,
+    /// Whether the system profile waits on a restart (#14). Decorates the
+    /// settled states; a pending update's own text wins over it.
+    restart_pending: bool,
 }
+
+/// The tray's own order for the Apply submenu, before the update's default
+/// is moved to the top.
+const APPLY_ORDER: [ApplyMode; 4] = [
+    ApplyMode::Full,
+    ApplyMode::HomeOnly,
+    ApplyMode::HomeAndBoot,
+    ApplyMode::SystemOnly,
+];
+
+/// The tooltip's sentence for a built update that changes the kernel.
+const KERNEL_CHANGES: &str = "The kernel changes: the system half finishes after a restart.";
+
+/// The tooltip's sentence while a restart is pending.
+const RESTART_PENDING: &str =
+    "Restart pending: the installed system boots a different kernel than the running one.";
 
 impl UpdateTray {
     pub fn new(
@@ -42,6 +61,7 @@ impl UpdateTray {
             has_error: false,
             troubleshoot_available,
             review_available,
+            restart_pending: false,
         }
     }
 
@@ -66,6 +86,10 @@ impl UpdateTray {
         self.has_error = has_error;
     }
 
+    pub fn set_restart_pending(&mut self, restart_pending: bool) {
+        self.restart_pending = restart_pending;
+    }
+
     /// A recorded failure takes the menu over from a pending update: the two
     /// blocks are mutually exclusive, and the failure is the thing to deal
     /// with first.
@@ -75,8 +99,15 @@ impl UpdateTray {
 
     fn status_line(&self) -> String {
         match &self.state {
+            // Before the first check -- which is also where a daemon the
+            // apply restarted comes up -- there is nothing to say "up to
+            // date" about, but the restart still stands.
+            State::Idle if self.restart_pending => "Restart pending".to_string(),
             State::Idle => "No check performed yet".to_string(),
             State::Checking => "Checking for updates\u{2026}".to_string(),
+            State::UpToDate { .. } if self.restart_pending => {
+                "Up to date \u{00b7} restart pending".to_string()
+            }
             State::UpToDate { checked_at } => format!("Up to date (checked {checked_at})"),
             State::UpdatesAvailable(p) => p.status_line(),
             State::Building(progress) => progress.line(),
@@ -84,6 +115,46 @@ impl UpdateTray {
             State::Error { .. } => "Error \u{2014} see tooltip".to_string(),
             State::Blocked { .. } => "Apply blocked by local changes".to_string(),
         }
+    }
+
+    fn tool_tip_text(&self) -> String {
+        match &self.state {
+            State::UpdatesAvailable(p) => {
+                let mut lines = vec![p.summary.breakdown()];
+                if !p.built() {
+                    lines.push(
+                        p.plan
+                            .map(|plan| plan.describe())
+                            .unwrap_or_else(|| "Build plan unavailable".to_string()),
+                    );
+                }
+                lines.extend(p.baseline_note());
+                if p.needs_restart() {
+                    lines.push(KERNEL_CHANGES.to_string());
+                }
+                // The update's text won the status line; the tooltip carries
+                // the earlier restart as well.
+                if self.restart_pending {
+                    lines.push(RESTART_PENDING.to_string());
+                }
+                lines.join("\n")
+            }
+            State::Building(progress) => progress.detail(),
+            State::Error { message } => message.clone(),
+            State::Blocked { reason } => {
+                format!("{reason}\nThe tray clears itself once that is done.")
+            }
+            State::UpToDate { checked_at } if self.restart_pending => {
+                format!("Up to date (checked {checked_at})\n{RESTART_PENDING}")
+            }
+            State::Idle if self.restart_pending => RESTART_PENDING.to_string(),
+            _ => self.status_line(),
+        }
+    }
+
+    /// The Apply submenu's modes, the update's default first.
+    fn apply_modes(pending: &crate::state::PendingUpdate) -> Vec<ApplyMode> {
+        pending.apply_modes(&APPLY_ORDER)
     }
 
     /// The worker runs everything on one thread, so while any of these is in
@@ -96,9 +167,18 @@ impl UpdateTray {
     }
 }
 
-fn apply_item(label: &str, mode: ApplyMode) -> ksni::MenuItem<UpdateTray> {
+fn apply_label(mode: ApplyMode) -> &'static str {
+    match mode {
+        ApplyMode::Full => "System + home now",
+        ApplyMode::HomeOnly => "Home only",
+        ApplyMode::HomeAndBoot => "Home now, system on next boot",
+        ApplyMode::SystemOnly => "System only",
+    }
+}
+
+fn apply_item(mode: ApplyMode) -> ksni::MenuItem<UpdateTray> {
     ksni::menu::StandardItem {
-        label: label.to_string(),
+        label: apply_label(mode).to_string(),
         activate: Box::new(move |tray: &mut UpdateTray| {
             let _ = tray.tx.send(Command::Apply(mode));
         }),
@@ -151,29 +231,9 @@ impl ksni::Tray for UpdateTray {
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
-        let description = match &self.state {
-            State::UpdatesAvailable(p) => {
-                let mut lines = vec![p.summary.breakdown()];
-                if !p.built() {
-                    lines.push(
-                        p.plan
-                            .map(|plan| plan.describe())
-                            .unwrap_or_else(|| "Build plan unavailable".to_string()),
-                    );
-                }
-                lines.extend(p.baseline_note());
-                lines.join("\n")
-            }
-            State::Building(progress) => progress.detail(),
-            State::Error { message } => message.clone(),
-            State::Blocked { reason } => {
-                format!("{reason}\nThe tray clears itself once that is done.")
-            }
-            _ => self.status_line(),
-        };
         ksni::ToolTip {
             title: "NixOS Updates".to_string(),
-            description,
+            description: self.tool_tip_text(),
             ..Default::default()
         }
     }
@@ -269,12 +329,10 @@ impl ksni::Tray for UpdateTray {
                         label: "Apply".to_string(),
                         icon_name: self.icons.menu_name(MenuIcon::Apply),
                         icon_data: self.icons.menu_data(MenuIcon::Apply),
-                        submenu: vec![
-                            apply_item("System + home now", ApplyMode::Full),
-                            apply_item("Home only", ApplyMode::HomeOnly),
-                            apply_item("Home now, system on next boot", ApplyMode::HomeAndBoot),
-                            apply_item("System only", ApplyMode::SystemOnly),
-                        ],
+                        submenu: Self::apply_modes(pending)
+                            .into_iter()
+                            .map(apply_item)
+                            .collect(),
                         ..Default::default()
                     }
                     .into(),
@@ -333,7 +391,108 @@ impl crate::ui::Ui for ksni::Handle<UpdateTray> {
         self.update(move |tray| tray.set_has_error(has_error));
     }
 
+    fn set_restart_pending(&self, restart_pending: bool) {
+        self.update(move |tray| tray.set_restart_pending(restart_pending));
+    }
+
     fn shutdown(&self) {
         ksni::Handle::shutdown(self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{PendingUpdate, Summary};
+    use nixos_update_manager::Counts;
+
+    fn tray(state: State, restart_pending: bool) -> UpdateTray {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut tray = UpdateTray::new(
+            tx,
+            Arc::new(Icons::load(None)),
+            Canceller::default(),
+            false,
+            true,
+        );
+        tray.set_state(state);
+        tray.set_restart_pending(restart_pending);
+        tray
+    }
+
+    fn built(restart_needed: bool) -> PendingUpdate {
+        PendingUpdate {
+            summary: Summary {
+                total: Counts {
+                    upgraded: 12,
+                    added: 0,
+                    removed: 1,
+                },
+                system: Counts::default(),
+                home: Counts::default(),
+            },
+            system_path: Some("/nix/store/aaa".into()),
+            home_path: Some("/nix/store/bbb".into()),
+            main_rev: "deadbeef".into(),
+            lock_hash: "cafe".into(),
+            packages: Vec::new(),
+            inputs: Vec::new(),
+            roots: Vec::new(),
+            plan: None,
+            baseline: None,
+            adopted: None,
+            restart_needed,
+        }
+    }
+
+    #[test]
+    fn a_kernel_change_moves_the_next_boot_to_the_top_of_apply() {
+        assert_eq!(
+            UpdateTray::apply_modes(&built(true)),
+            vec![
+                ApplyMode::HomeAndBoot,
+                ApplyMode::Full,
+                ApplyMode::HomeOnly,
+                ApplyMode::SystemOnly,
+            ]
+        );
+        assert_eq!(UpdateTray::apply_modes(&built(false)), APPLY_ORDER.to_vec());
+
+        let t = tray(State::UpdatesAvailable(built(true)), false);
+        assert!(t.status_line().ends_with("\u{00b7} needs restart"));
+        assert!(t.tool_tip_text().ends_with(KERNEL_CHANGES));
+        let t = tray(State::UpdatesAvailable(built(false)), false);
+        assert!(!t.tool_tip_text().contains("restart"));
+    }
+
+    #[test]
+    fn a_pending_restart_decorates_the_settled_states() {
+        let up = State::UpToDate {
+            checked_at: "14:02".into(),
+        };
+        assert_eq!(
+            tray(up.clone(), true).status_line(),
+            "Up to date \u{00b7} restart pending"
+        );
+        assert_eq!(
+            tray(up.clone(), true).tool_tip_text(),
+            format!("Up to date (checked 14:02)\n{RESTART_PENDING}")
+        );
+        assert_eq!(tray(up, false).status_line(), "Up to date (checked 14:02)");
+        assert_eq!(tray(State::Idle, true).status_line(), "Restart pending");
+        assert_eq!(
+            tray(State::Idle, false).status_line(),
+            "No check performed yet"
+        );
+    }
+
+    /// A pending update's text wins the status line; the tooltip has both.
+    #[test]
+    fn a_pending_update_wins_over_a_pending_restart() {
+        let t = tray(State::UpdatesAvailable(built(true)), true);
+        assert!(!t.status_line().contains("restart pending"));
+        let tip = t.tool_tip_text();
+        assert!(tip.contains(KERNEL_CHANGES));
+        assert!(tip.ends_with(RESTART_PENDING));
     }
 }

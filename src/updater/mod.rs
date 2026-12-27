@@ -1,3 +1,4 @@
+mod boot;
 mod diff;
 mod git;
 mod inputs;
@@ -312,6 +313,11 @@ pub struct Worker {
     /// Consecutive scheduled checks that hit GitHub's rate limit and were
     /// retried quietly. Reset by any check that gets an answer.
     rate_limited_checks: u32,
+    /// The system profile boots a kernel the running system did not (#14):
+    /// an applied update -- or a switch by any other tool -- is waiting on a
+    /// restart. Computed, never persisted: it is a few readlinks, and the
+    /// next boot answers it by itself. What the frontend was last told.
+    restart_pending: bool,
 }
 
 impl Worker {
@@ -333,6 +339,7 @@ impl Worker {
             review,
             canceller,
             rate_limited_checks: 0,
+            restart_pending: false,
         }
     }
 
@@ -437,6 +444,16 @@ impl Worker {
         p
     }
 
+    /// Whether `p`'s built system boots another kernel than the running one
+    /// did, judged again: what was booted changes under a pending update with
+    /// a reboot, and a state.json from before #14 never recorded it.
+    fn judge_restart(&self, mut p: PendingUpdate) -> PendingUpdate {
+        if let Some(system) = &p.system_path {
+            p.restart_needed = boot::needs_restart(&self.cfg.booted_system, Path::new(system));
+        }
+        p
+    }
+
     /// Notified on the transition only: the timer re-polls without nagging.
     fn enter_blocked(&mut self, reason: String) {
         let already = matches!(self.state, State::Blocked { .. });
@@ -515,6 +532,34 @@ impl Worker {
         self.ui.set_state(state);
     }
 
+    /// Compare what was booted with what the system profile boots next, and
+    /// tell the frontend when that answer changed. The profile rather than
+    /// `/run/current-system`, so a `HomeAndBoot` apply -- which moves only the
+    /// profile -- counts as pending too.
+    fn refresh_restart_pending(&mut self) {
+        let pending = boot::needs_restart(&self.cfg.booted_system, &system_profile());
+        if pending != self.restart_pending {
+            log::info!(
+                "restart pending: {pending} ({} against {})",
+                self.cfg.booted_system.display(),
+                system_profile().display()
+            );
+            self.restart_pending = pending;
+            self.ui.set_restart_pending(pending);
+        }
+    }
+
+    /// The body of "Update applied": what was applied, and -- when the
+    /// system it leaves behind boots another kernel -- that a restart is what
+    /// finishes it. Call after [`Worker::refresh_restart_pending`].
+    fn applied_body(&self, body: String) -> String {
+        if !self.restart_pending {
+            return body;
+        }
+        let stop = if body.ends_with('.') { "" } else { "." };
+        format!("{body}{stop} {RESTART_TO_FINISH}")
+    }
+
     /// Record (or clear) the failure the troubleshooting entries work from. The
     /// tray is only told whether one exists; the report stays here.
     fn set_last_error(&mut self, report: Option<ErrorReport>) {
@@ -544,6 +589,9 @@ impl Worker {
     /// A dirty checkout has no say here: validation looks only at `main`, the
     /// worktree and the out-links, none of which uncommitted work touches.
     pub fn restore(&mut self) {
+        // At startup, which is also where a daemon restarted by the home
+        // activation learns what the apply it was running left behind.
+        self.refresh_restart_pending();
         let state_file = self.cfg.state_file();
         let Some(pending) = state::load_pending(&state_file) else {
             return;
@@ -555,7 +603,7 @@ impl Worker {
         match persisted {
             Persisted::Pending => {
                 log::info!("restored pending update from {}", state_file.display());
-                let pending = self.compare_baseline(pending);
+                let pending = self.judge_restart(self.compare_baseline(pending));
                 self.set_state(State::UpdatesAvailable(pending));
             }
             // The apply finished, but the daemon running it was stopped by
@@ -565,8 +613,8 @@ impl Worker {
             Persisted::Applied => {
                 log::info!("pending update was applied before this restart");
                 state::clear_pending(&state_file);
-                self.notifier
-                    .info("Update applied", &pending.summary.short());
+                let body = self.applied_body(pending.summary.short());
+                self.notifier.info("Update applied", &body);
             }
             Persisted::Stale => {
                 log::info!("persisted state is stale, discarding");
@@ -656,6 +704,9 @@ impl Worker {
         // Ahead of every arm below: the check is over whichever way it went,
         // and what follows is the outcome's own notification.
         self.notifier.clear_status();
+        // A check is also when a switch made by hand, or a reboot that
+        // finished one, is noticed.
+        self.refresh_restart_pending();
         if outcome.is_ok() {
             self.rate_limited_checks = 0;
         }
@@ -676,7 +727,7 @@ impl Worker {
                     Some(pending) => {
                         // The same update, but what is running may have
                         // moved under it since.
-                        let pending = self.compare_baseline(pending);
+                        let pending = self.judge_restart(self.compare_baseline(pending));
                         if manual {
                             self.notifier.info(
                                 "No new changes",
@@ -953,6 +1004,8 @@ impl Worker {
                 plan: Some(plan),
                 baseline,
                 adopted,
+                // Nothing is built yet to compare.
+                restart_needed: false,
             },
         )))
     }
@@ -1238,6 +1291,7 @@ impl Worker {
             plan: Some(plan),
             baseline: p.baseline.clone(),
             adopted: p.adopted.clone(),
+            restart_needed: boot::needs_restart(&self.cfg.booted_system, &system_path),
         })))
     }
 
@@ -1280,6 +1334,9 @@ impl Worker {
         // stands for exactly that window and comes down here, whichever way it
         // went, so the outcome below is the only one left standing.
         self.notifier.clear_status();
+        // On the outcome, not inside the helper: whatever ran the system
+        // half, the profile it left is what a restart would boot.
+        self.refresh_restart_pending();
 
         match outcome {
             Ok(ApplyOutcome::Applied {
@@ -1290,19 +1347,23 @@ impl Worker {
                 if os_done && home_done {
                     state::clear_pending(&self.cfg.state_file());
                     self.set_last_error(None);
-                    let body = if mode == ApplyMode::HomeAndBoot {
+                    let body = self.applied_body(if mode == ApplyMode::HomeAndBoot {
                         format!(
                             "{}. The system generation takes effect on the next boot.",
                             pending.summary.short()
                         )
                     } else {
                         pending.summary.short()
-                    };
+                    });
                     if caveats.is_empty() {
                         self.notifier.info("Update applied", &body);
                     } else {
+                        let mut lines = caveats.clone();
+                        if self.restart_pending {
+                            lines.push(RESTART_TO_FINISH.to_string());
+                        }
                         self.notifier
-                            .error("Update applied with a caveat", &caveats.join("\n\n"));
+                            .error("Update applied with a caveat", &lines.join("\n\n"));
                     }
                     self.set_state(State::Idle);
                 } else {
@@ -1897,6 +1958,9 @@ fn quiet_update(
         .all(|c| announced.contains(c))
 }
 
+/// What "Update applied" adds when the system it left boots another kernel.
+const RESTART_TO_FINISH: &str = "Restart to finish: the kernel changed.";
+
 /// A program or path outside the checkout that the build, apply and restore
 /// paths reach for, overridable from the environment the way nix itself is
 /// (`NIXOS_UPDATE_NIX`, in `nix.rs`). The overrides exist so the tests can
@@ -2111,6 +2175,7 @@ mod tests {
             plan: None,
             baseline: None,
             adopted: None,
+            restart_needed: false,
         }
     }
 
@@ -2281,6 +2346,7 @@ mod tests {
             plan: None,
             baseline: None,
             adopted: None,
+            restart_needed: false,
         };
         (repo, wt, p)
     }
@@ -2452,6 +2518,7 @@ mod tests {
         State(&'static str),
         Progress(u8),
         HasError(bool),
+        RestartPending(bool),
         UiShutdown,
         /// Summary and body: the body is what tells a boot-only apply, or a
         /// caveat, from a plain success.
@@ -2502,6 +2569,12 @@ mod tests {
         }
         fn set_has_error(&self, has_error: bool) {
             self.0.lock().unwrap().push(Seen::HasError(has_error));
+        }
+        fn set_restart_pending(&self, restart_pending: bool) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(Seen::RestartPending(restart_pending));
         }
         fn shutdown(&self) {
             self.0.lock().unwrap().push(Seen::UiShutdown);
@@ -2608,6 +2681,10 @@ mod tests {
             remote: Some("origin".into()),
             auto_push: false,
             frontend: crate::config::Frontend::Tray,
+            // Next to the stand-ins, which put a link there; a worker
+            // without them has nothing booted to compare and never sees a
+            // restart, whatever the machine running the tests booted.
+            booted_system: repo.parent().unwrap().join("stand-ins/booted-system"),
         };
         std::fs::create_dir_all(&cfg.cache_dir).unwrap();
         let log = Log::default();
@@ -2649,6 +2726,7 @@ mod tests {
             plan: None,
             baseline: None,
             adopted: None,
+            restart_needed: false,
         };
         state::save_pending(&worker.cfg.state_file(), &p).unwrap();
         p

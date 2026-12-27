@@ -4,7 +4,8 @@
 //! it everything else it runs: nix (`NIXOS_UPDATE_NIX`), run0 and the
 //! privileged helper, `systemd-run` and the home generation's `activate`,
 //! and the running system, system profile and home profile it compares
-//! against. Each stand-in is a shell script that appends one line per call
+//! against -- plus, where `fake_worker` points `booted_system`, what the
+//! machine booted. Each stand-in is a shell script that appends one line per call
 //! to `calls` and is steered by knob files next to it, so a test reads as
 //! "set these knobs, drive the worker, assert what the user was shown".
 
@@ -212,6 +213,9 @@ impl StandIns {
         std::fs::create_dir_all(state.join("nix/profiles")).unwrap();
         symlink(store.join("system-old"), dir.join("current-system")).unwrap();
         symlink(store.join("system-old"), dir.join("system-profile")).unwrap();
+        // No kernel links in either system unless a test adds them with
+        // `kernel`, so nothing here needs a restart by default.
+        symlink(store.join("system-old"), dir.join("booted-system")).unwrap();
         symlink(
             store.join("home-old"),
             state.join("nix/profiles/home-manager"),
@@ -301,6 +305,20 @@ impl StandIns {
 
     fn home_profile(&self) -> PathBuf {
         self.link("state/nix/profiles/home-manager")
+    }
+
+    /// Give the `side` system (`system-old`, `system-new`) the kernel,
+    /// initrd and modules of `version`, the way a NixOS toplevel links them.
+    fn kernel(&self, side: &str, version: &str) {
+        for (link, item) in [
+            ("kernel", format!("linux-{version}")),
+            ("initrd", format!("initrd-{version}")),
+            ("kernel-modules", format!("modules-{version}")),
+        ] {
+            let target = self.store.join(item);
+            std::fs::create_dir_all(&target).unwrap();
+            std::os::unix::fs::symlink(target, self.store.join(side).join(link)).unwrap();
+        }
     }
 
     fn point(&self, name: &str, target: &str) {
@@ -2451,4 +2469,173 @@ fn an_adopted_update_whose_home_failed_is_resumed_after_a_restart() {
     );
     assert_eq!(s.count("helper"), 1);
     assert_eq!(s.home_profile(), s.store.join("home-new"));
+}
+
+// Restart needed (#14).
+
+/// Booted on `system-old`'s kernel, with `system-new` on `new_kernel`, and
+/// the update checked and built.
+fn built_with_kernels(name: &str, new_kernel: &str) -> (Worker, Log, StandIns) {
+    let (mut worker, log, _repo) = fake_worker(name);
+    let s = StandIns::new(&worker);
+    s.kernel("system-old", "6.12.4");
+    s.kernel("system-new", new_kernel);
+    s.knob("update.lock", UPDATED_LOCK);
+    worker.restore();
+    worker.check(Trigger::Manual);
+    worker.build(Trigger::Manual);
+    assert!(pending_of(&worker).built());
+    take(&log);
+    (worker, log, s)
+}
+
+#[test]
+fn a_build_on_the_same_kernel_needs_no_restart() {
+    let (mut worker, log, _s) = built_with_kernels("e2e-same-kernel", "6.12.4");
+    let pending = pending_of(&worker);
+    assert!(!pending.restart_needed);
+    assert_eq!(pending.default_mode(), ApplyMode::Full);
+    assert!(!pending.status_line().contains("restart"));
+    assert_eq!(
+        pending.review_request("h").modes,
+        ApplyMode::MENU_ORDER.to_vec()
+    );
+
+    worker.apply(ApplyMode::Full);
+
+    assert_eq!(
+        take(&log),
+        applied(Seen::Info("Update applied".into(), SUMMARY.into()))
+    );
+}
+
+/// The kernel changes: the build says so, persists it, and the default
+/// moves to the next boot; applying that leaves a restart pending, which
+/// the outcome and the frontend both carry.
+#[test]
+fn a_build_that_changes_the_kernel_needs_a_restart() {
+    let (mut worker, log, s) = built_with_kernels("e2e-new-kernel", "6.12.9");
+    let pending = pending_of(&worker);
+    assert!(pending.restart_needed);
+    assert_eq!(
+        state::load_pending(&worker.cfg.state_file()),
+        Some(pending.clone())
+    );
+    let request = pending.review_request("h");
+    assert!(request.restart_needed);
+    assert_eq!(request.modes[0], ApplyMode::HomeAndBoot);
+    assert!(pending.status_line().ends_with("\u{00b7} needs restart"));
+
+    worker.apply(pending.default_mode());
+
+    let mut expected = applied(Seen::Info(
+        "Update applied".into(),
+        format!(
+            "{SUMMARY}. The system generation takes effect on the next boot. \
+             Restart to finish: the kernel changed."
+        ),
+    ));
+    // Recomputed on the outcome, ahead of what it says.
+    expected.insert(4, Seen::RestartPending(true));
+    assert_eq!(take(&log), expected);
+    assert_eq!(s.link("system-profile"), s.store.join("system-new"));
+    assert_eq!(s.link("current-system"), s.store.join("system-old"));
+}
+
+/// A full switch on a new kernel is applied as asked; the restart is still
+/// what finishes it.
+#[test]
+fn a_full_switch_to_a_new_kernel_says_to_restart() {
+    let (mut worker, log, _s) = built_with_kernels("e2e-new-kernel-full", "6.12.9");
+
+    worker.apply(ApplyMode::Full);
+
+    let mut expected = applied(Seen::Info(
+        "Update applied".into(),
+        format!("{SUMMARY}. Restart to finish: the kernel changed."),
+    ));
+    expected.insert(4, Seen::RestartPending(true));
+    assert_eq!(take(&log), expected);
+}
+
+/// Restart pending is computed, not stored: a daemon started on a profile
+/// that boots another kernel says so, and the boot into it clears it at
+/// the next check.
+#[test]
+fn a_pending_restart_is_noticed_at_startup_and_cleared_by_the_boot() {
+    let (mut worker, log, _repo) = fake_worker("e2e-restart-pending");
+    let s = StandIns::new(&worker);
+    s.kernel("system-old", "6.12.4");
+    s.kernel("system-new", "6.12.9");
+    s.point("system-profile", "system-new");
+    s.point("current-system", "system-new");
+
+    worker.restore();
+    assert_eq!(take(&log), vec![Seen::RestartPending(true)]);
+    // Only a change is pushed.
+    worker.restore();
+    assert_eq!(take(&log), vec![]);
+
+    s.point("booted-system", "system-new");
+    worker.check(Trigger::Manual);
+    let seen = take(&log);
+    assert!(seen.contains(&Seen::RestartPending(false)), "{seen:?}");
+    assert!(matches!(worker.state, State::UpToDate { .. }));
+}
+
+/// The daemon the home activation restarted reports the apply -- and, the
+/// kernel having changed, the restart that finishes it.
+#[test]
+fn an_update_applied_before_a_restart_says_to_restart_when_the_kernel_changed() {
+    let (worker, _log, s) = built_with_kernels("e2e-restore-new-kernel", "6.12.9");
+    s.point("current-system", "system-new");
+    s.point("system-profile", "system-new");
+    s.point("state/nix/profiles/home-manager", "home-new");
+    let (mut worker, log) = restart(&worker);
+
+    worker.restore();
+
+    assert_eq!(
+        take(&log),
+        vec![
+            Seen::RestartPending(true),
+            Seen::Info(
+                "Update applied".into(),
+                format!("{SUMMARY}. Restart to finish: the kernel changed.")
+            ),
+        ]
+    );
+}
+
+/// A state.json from before #14 has no `restart_needed`; it still loads,
+/// and the built update it describes is judged against the booted kernel
+/// on the way in.
+#[test]
+fn a_state_file_from_before_restart_needed_still_restores() {
+    let (worker, _log, _s) = built_with_kernels("e2e-restore-old-state", "6.12.9");
+    let mut json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(worker.cfg.state_file()).unwrap()).unwrap();
+    json.as_object_mut().unwrap().remove("restart_needed");
+    std::fs::write(worker.cfg.state_file(), json.to_string()).unwrap();
+    let (mut worker, log) = restart(&worker);
+
+    worker.restore();
+
+    assert_eq!(take(&log), vec![Seen::State("UpdatesAvailable")]);
+    assert!(pending_of(&worker).restart_needed);
+}
+
+/// A reboot onto the new kernel while the update waits (booting a
+/// generation staged by hand, say) is noticed by the next re-check.
+#[test]
+fn a_re_check_judges_the_restart_again() {
+    let (mut worker, log, s) = built_with_kernels("e2e-recheck-kernel", "6.12.9");
+    assert!(pending_of(&worker).restart_needed);
+    s.point("booted-system", "system-new");
+
+    worker.check(Trigger::Scheduled);
+
+    assert!(matches!(worker.state, State::UpdatesAvailable(_)));
+    assert!(!pending_of(&worker).restart_needed);
+    take(&log);
 }
