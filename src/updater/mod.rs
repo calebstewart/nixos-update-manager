@@ -583,7 +583,10 @@ impl Worker {
                 return Ok(Persisted::Applied);
             }
         }
-        if git::rev_parse(&self.cfg.flake, &git::branch_ref(&self.cfg.main_branch))? != p.main_rev {
+        // So has a partial one that got past the merge (home activation
+        // failed, or restarted this daemon before it finished): still
+        // pending, and the guards below hold for it as they do before.
+        if main_at(&self.cfg.flake, &self.cfg.main_branch, p)? == MainAt::Moved {
             return Ok(Persisted::Stale);
         }
         let pending = match (&p.system_path, &p.home_path) {
@@ -800,17 +803,25 @@ impl Worker {
     /// `flake.lock` hashing to `lock_hash`.
     fn restore_worktree_lock(&self, pending: &PendingUpdate, lock: &[u8]) -> Result<bool> {
         let worktree = self.cfg.worktree();
-        if git::rev_parse(&self.cfg.flake, &git::branch_ref(&self.cfg.main_branch))?
-            != pending.main_rev
-        {
-            return Ok(false);
-        }
-        if let Some(rev) = &pending.adopted {
-            git::reset_worktree(&worktree, rev)?;
-        }
-        if git::rev_parse(&worktree, "HEAD")?
-            != *pending.adopted.as_ref().unwrap_or(&pending.main_rev)
-        {
+        let flake = &self.cfg.flake;
+        let main = &self.cfg.main_branch;
+        let expected = match main_at(flake, main, pending)? {
+            MainAt::Checked => {
+                if let Some(rev) = &pending.adopted {
+                    git::reset_worktree(&worktree, rev)?;
+                }
+                pending
+                    .adopted
+                    .as_ref()
+                    .unwrap_or(&pending.main_rev)
+                    .clone()
+            }
+            // Partially applied: the merge is `main` itself, which is what
+            // the reset put the worktree on.
+            MainAt::Merged => git::rev_parse(flake, &git::branch_ref(main))?,
+            MainAt::Moved => return Ok(false),
+        };
+        if git::rev_parse(&worktree, "HEAD")? != expected {
             return Ok(false);
         }
         std::fs::write(worktree.join("flake.lock"), lock).context("restoring flake.lock")?;
@@ -874,7 +885,13 @@ impl Worker {
             None => {
                 let update_log = nix::flake_update(&worktree)?;
                 if !git::lock_changed(&worktree)? {
-                    return Ok(CheckOutcome::UpToDate);
+                    // Nothing newer than what `main` holds -- which, after a
+                    // partial apply, is the pending update's own merge. That
+                    // update is not up to date until its other half lands.
+                    return Ok(match previous {
+                        Some(p) if is_update_merge(flake, &main_rev, p)? => CheckOutcome::Unchanged,
+                        _ => CheckOutcome::UpToDate,
+                    });
                 }
 
                 // The same main with the same lock is the same update. Leaving it
@@ -1354,9 +1371,10 @@ impl Worker {
     }
 
     fn do_apply(&self, p: &PendingUpdate, mode: ApplyMode) -> Result<ApplyOutcome> {
-        let flake = &self.cfg.flake;
-
-        if git::rev_parse(flake, &git::branch_ref(&self.cfg.main_branch))? != p.main_rev {
+        // `main` legitimately moves under an update that an earlier apply
+        // merged and then stopped short of finishing; resuming that is what
+        // the idempotence guards below are for.
+        if main_at(&self.cfg.flake, &self.cfg.main_branch, p)? == MainAt::Moved {
             return Ok(ApplyOutcome::Stale {
                 message: format!(
                     "{} moved since the last check; run Check for updates again.",
@@ -1703,16 +1721,67 @@ fn merge_lock(
         );
     }
     // Already merged by an earlier, partially completed apply.
-    if git::rev_parse(flake, &git::branch_ref(main))? == git::rev_parse(flake, branch)? {
+    let head = git::rev_parse(flake, &git::branch_ref(main))?;
+    if head == git::rev_parse(flake, branch)? || is_update_merge(flake, &head, p)? {
         return Ok(());
     }
     if git::path_dirty(flake, "flake.lock")? {
         bail!("flake.lock was modified locally during the apply");
     }
-    if git::rev_parse(flake, &git::branch_ref(main))? != p.main_rev {
+    if head != p.main_rev {
         bail!("{main} moved during the apply");
     }
     git::merge_back(flake, branch, main)
+}
+
+/// Where the main branch stands relative to update `p`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainAt {
+    /// Still at `main_rev`, where the check found it.
+    Checked,
+    /// Moved by this update's own merge: an earlier apply got past
+    /// [`merge_lock`] and then stopped short of home, so the update is
+    /// partially applied, not superseded.
+    Merged,
+    /// Moved for any other reason. The update no longer applies.
+    Moved,
+}
+
+fn main_at(flake: &Path, main: &str, p: &PendingUpdate) -> Result<MainAt> {
+    let head = git::rev_parse(flake, &git::branch_ref(main))?;
+    Ok(if head == p.main_rev {
+        MainAt::Checked
+    } else if is_update_merge(flake, &head, p)? {
+        MainAt::Merged
+    } else {
+        MainAt::Moved
+    })
+}
+
+/// Is `head` exactly what [`merge_lock`] makes of `p` on top of `main_rev`?
+///
+/// For an adopted update that is the adopted commit. Otherwise it is one
+/// commit whose parent is `main_rev` and which changes `flake.lock`, to the
+/// update's lock, and nothing else -- anything more and `main` moved for
+/// some other reason as well.
+fn is_update_merge(flake: &Path, head: &str, p: &PendingUpdate) -> Result<bool> {
+    if let Some(rev) = &p.adopted {
+        return Ok(head == rev);
+    }
+    // A root commit has no parent, and is no merge of anything.
+    let Ok(parent) = git::rev_parse(flake, &format!("{head}^")) else {
+        return Ok(false);
+    };
+    if parent != p.main_rev
+        || git::git(flake, &["diff", "--name-only", &p.main_rev, head, "--"])? != "flake.lock"
+    {
+        return Ok(false);
+    }
+    is_update_lock(
+        &git::blob_at(flake, head, "flake.lock")?,
+        &p.lock_hash,
+        || git::blob_at(flake, &p.main_rev, "flake.lock"),
+    )
 }
 
 /// Is `actual` (a `flake.lock` blob id) the lock of the update identified by
@@ -2301,6 +2370,37 @@ mod tests {
         let main_before = git::rev_parse(&repo, "main").unwrap();
         assert!(merge_lock(&repo, &wt, "nixos-update", "main", &p).is_err());
         assert_eq!(git::rev_parse(&repo, "main").unwrap(), main_before);
+    }
+
+    /// #31: the merge an earlier apply made is the update's own, so `main`
+    /// standing on it is "merged", not "moved".
+    #[test]
+    fn main_on_the_update_s_own_merge_is_merged() {
+        let (repo, wt, p) = checked_update("main-at-merged");
+        assert_eq!(main_at(&repo, "main", &p).unwrap(), MainAt::Checked);
+        merge_lock(&repo, &wt, "nixos-update", "main", &p).unwrap();
+        assert_eq!(main_at(&repo, "main", &p).unwrap(), MainAt::Merged);
+    }
+
+    /// A commit on top of `main_rev` that carries the update's lock and
+    /// something else besides is not the update's merge.
+    #[test]
+    fn a_lock_commit_that_changes_more_is_not_the_update_s_merge() {
+        let (repo, wt, p) = checked_update("main-at-more");
+        std::fs::write(wt.join("other.txt"), "more\n").unwrap();
+        commit_all(&wt, "the lock and more");
+        git::merge_back(&repo, "nixos-update", "main").unwrap();
+        assert_eq!(main_at(&repo, "main", &p).unwrap(), MainAt::Moved);
+    }
+
+    /// Nor is the merge with a further commit on top of it.
+    #[test]
+    fn main_moving_past_the_update_s_merge_is_moved() {
+        let (repo, wt, p) = checked_update("main-at-past");
+        merge_lock(&repo, &wt, "nixos-update", "main", &p).unwrap();
+        std::fs::write(repo.join("other.txt"), "moved\n").unwrap();
+        commit_all(&repo, "main moves on");
+        assert_eq!(main_at(&repo, "main", &p).unwrap(), MainAt::Moved);
     }
 
     /// An update adopted from the remote (#8) whose commit changed only the
