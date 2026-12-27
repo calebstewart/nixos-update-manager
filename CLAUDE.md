@@ -38,7 +38,7 @@ src/
     ├── diff.rs      # nix store diff-closures parser
     ├── inputs.rs    # `nix flake update` stderr parser -> input changes
     └── tests/pipeline.rs  # the worker end to end against stand-in nix, run0, helper, systemd-run and profiles
-apply-system.sh      # privileged half, installed to libexec, run via run0
+apply-system.sh      # privileged half, installed to libexec, run via run0 or apply-unit.sh
 apply-unit.sh        # the same half as a unit: validates the instance name, execs apply-system.sh
 nix/package.nix      # buildRustPackage; wraps each binary separately
 nix/icons.nix        # runCommand + resvg; colours are arguments
@@ -80,8 +80,9 @@ shell's `NIXOS_UPDATE_APPLY_HELPER` points into it), so a failing test or an
 untracked module makes even `nix develop` fail. `nix/package.nix` carries
 `nativeCheckInputs = [ git ]` because the `git.rs` tests drive a real git in
 the sandbox. There is no VM test; the unit is covered by `checks.nixos-module`
-(it evaluates and keeps the settings an apply depends on) and the pipeline
-tests drive `apply-unit.sh` and `apply-system.sh` against stand-ins.
+(it evaluates and keeps the settings an apply depends on), and the
+`system_unit.rs` tests run `apply-unit.sh` and `apply-system.sh` themselves
+against a stand-in helper and `nix-env`.
 
 ## Conventions
 
