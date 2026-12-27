@@ -189,12 +189,18 @@ if [ -f "$D/helper.units-failed" ]; then cat "$D/helper.units-failed" >&2; exit 
 exit 0
 "#;
 
-/// `systemd-run --user --wait ... <activate>`: runs its last argument.
+/// `systemd-run --user --wait ... <activate>`: runs its last argument, with
+/// its output in the file `--property=StandardOutput=truncate:` names, as
+/// the real one does.
 const SYSTEMD_RUN: &str = r#"#!/bin/sh
 D='@D@'
 echo "systemd-run $*" >> "$D/calls"
-while [ $# -gt 1 ]; do shift; done
-exec "$1"
+out=/dev/null
+while [ $# -gt 1 ]; do
+  case "$1" in --property=StandardOutput=truncate:*) out="${1#*truncate:}" ;; esac
+  shift
+done
+exec "$1" > "$out" 2>&1
 "#;
 
 /// The new home generation's `activate`: points the home profile at
@@ -2337,6 +2343,14 @@ fn half_applied(name: &str, mode: ApplyMode) -> (Worker, Log, StandIns) {
     worker.apply(mode);
 
     assert_eq!(take(&log), apply_failed());
+    // The output went to a file, not a pipe the daemon's death would break,
+    // and the failure quotes it.
+    let report = worker.last_error.as_ref().unwrap();
+    assert!(
+        report.message.contains("error: activation failed"),
+        "{}",
+        report.message
+    );
     assert_eq!(main_lock(&worker), lock, "the merge precedes activation");
     assert_eq!(s.home_profile(), s.store.join("home-old"));
     assert!(worker.cfg.state_file().exists());

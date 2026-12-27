@@ -398,6 +398,12 @@ impl Config {
         self.cache_dir.join("troubleshoot.md")
     }
 
+    /// Where the home activation's output goes. Overwritten by every
+    /// activation, and quoted when one fails.
+    pub fn home_activation_log(&self) -> PathBuf {
+        self.cache_dir.join("home-activation.log")
+    }
+
     pub fn system_installable(&self) -> String {
         format!(
             "{}#nixosConfigurations.{}.config.system.build.toplevel",
