@@ -53,6 +53,31 @@ services.nixos-update-manager = {
 | `iconPackage` | package | derived | The rendered icon theme the daemon is pointed at. Defaults to the icons package with the non-null `icons.*` applied. |
 | `package` | package | this flake's | The daemon package. |
 
+## The system unit
+
+The NixOS module, `nixosModules.default`, has its own
+`services.nixos-update-manager` in the host's NixOS configuration. It installs
+the unit the daemon applies the system half through; see
+[Installation](@/installation.md#the-system-unit).
+
+```nix
+services.nixos-update-manager = {
+  enable = true;
+  # passwordlessGroup = "wheel";
+};
+```
+
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `enable` | bool | `false` | Install `nixos-update-apply@.service`. The daemon then starts it for the system half of an apply instead of `run0`, and the polkit prompt names the unit and the store path. |
+| `passwordlessGroup` | null or string | `null` | Members of this group start the unit without authenticating. Null keeps the prompt. |
+| `package` | package | this flake's | The package whose helper the unit runs. |
+
+`passwordlessGroup` adds a polkit rule that only covers *starting* an
+instance of this unit whose name the unit would accept. That is still the power
+to activate any NixOS system closure in the store, which is root in all but
+name — so only name a group that could already become root without a password.
+
 ## The checkout and the branch
 
 `flakePath` must be a git checkout that declares

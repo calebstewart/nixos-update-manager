@@ -96,7 +96,8 @@ finds nothing new, or a reboot leaves it where it was.
   (the host defaults to the machine's hostname and the user to `$USER`; both
   can be overridden on the command line).
 - Standalone home-manager for the user's home generation.
-- systemd with `run0` (systemd 256 or later) and a polkit agent in the session.
+- systemd with `run0` (systemd 256 or later) and a polkit agent in the session;
+  with the NixOS module's apply unit installed, `run0` is not needed.
 - A StatusNotifierItem host (most bars and shells) and a notification daemon.
 - A clean working tree at the time of a check: the daemon builds from what is
   committed on `main`.
@@ -197,7 +198,10 @@ to raise the limit (see the documentation site for an example).
 
 Applying the system half runs `nix-env --set` on the system profile followed
 by `switch-to-configuration` (`switch` or `boot`) through a small helper
-installed in `libexec`, under `run0`. Exit status 4 from
+installed in `libexec`, under `run0` -- or, with the NixOS module
+(`nixosModules.default`), through `nixos-update-apply@.service`, whose
+instance name carries the action and the store path so the polkit prompt
+names what is being activated. Exit status 4 from
 `switch-to-configuration` is treated as a finished switch with a warning, since
 by then the profile, boot entry and activation are done and the status only
 reports that some unit is failed. The home half runs in a transient

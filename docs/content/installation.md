@@ -17,9 +17,10 @@ command-line flag.
   hostname and the user to `$USER`; both can be overridden.
 - **Standalone Home-Manager** for the user's home generation. The daemon
   activates the two halves separately, which is what the four apply modes are.
-- **systemd 256 or later**, for `run0`. The privileged half of an apply runs
-  through it, so the prompt is your desktop's own polkit agent — which has to be
-  running in the session.
+- **systemd 256 or later**, for `run0` — unless you install the
+  [system unit](#the-system-unit), which needs no `run0`. Either way the
+  privileged half of an apply is authorized through polkit, so the prompt is
+  your desktop's own polkit agent — which has to be running in the session.
 - **A StatusNotifierItem host** — most bars and desktop shells are one — and a
   notification daemon.
 - **Committed work, before you apply.** The daemon builds from what is
@@ -85,12 +86,54 @@ lock file.
   `graphical-session.target`, restarted on failure. Its `ExecStart` is the
   daemon with every configured option spelled out as a flag.
 - Nothing outside your home. The privileged half of an apply is a small helper
-  in the package's `libexec`, invoked through `run0` at the moment it is needed.
+  in the package's `libexec`, invoked through `run0` at the moment it is needed
+  — or through the [system unit](#the-system-unit), if the NixOS module
+  installed it.
 
 Everything the daemon writes lives under `~/.cache/nixos-update-manager`: the
 `worktree/` it checks in, the `result-system` and `result-home` out-links of a
 built update, the `state.json` that carries a pending update across restarts,
 and the `troubleshoot.md` of the most recent failure.
+
+## The system unit
+
+Optional, and recommended. `run0` starts a transient unit, and polkit is asked
+before that unit exists — so the prompt can only say that *something* wants to
+run as root. The NixOS module installs a unit for it instead,
+`nixos-update-apply@.service`, and the prompt names what it starts:
+
+```
+Authentication is required to start
+'nixos-update-apply@switch:<hash>-nixos-system-laptop-26.05.20261201.abcdef0.service'.
+```
+
+That is the action (`switch` or `boot`) and the store path being activated.
+Import `nixosModules.default` into the host's NixOS configuration:
+
+```nix
+nixosConfigurations.laptop = nixpkgs.lib.nixosSystem {
+  modules = [
+    nixos-update-manager.nixosModules.default
+    { services.nixos-update-manager.enable = true; }
+    # ...
+  ];
+};
+```
+
+The daemon looks for the unit at every apply (`systemctl cat
+nixos-update-apply@.service`): with it, the system half starts the unit and
+waits for it; without it — the module not imported, or the unit masked — it goes
+through `run0` exactly as before. Nothing in the Home-Manager configuration
+changes, and installing or removing the module needs no daemon restart.
+
+The password is still asked. To let an admin group start the unit without one,
+see [`passwordlessGroup`](@/configuration.md#the-system-unit) — and read what
+it allows first.
+
+The unit takes nothing but its instance name and refuses any it would not have
+been given: the action must be `switch` or `boot`, and the rest a NixOS system
+directly in `/nix/store`, written with only the characters a unit name holds
+unescaped. The helper it runs checks the same again.
 
 ## Check that it came up
 
