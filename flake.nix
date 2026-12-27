@@ -52,6 +52,12 @@
         _file = "${self}/nix/hm-module.nix";
         imports = [ (import ./nix/hm-module.nix { inherit self; }) ];
       };
+
+      # The system half's unit, wrapped the same way for the same reason.
+      nixosModule = {
+        _file = "${self}/nix/nixos-module.nix";
+        imports = [ (import ./nix/nixos-module.nix { inherit self; }) ];
+      };
     in
     {
       packages = forAllSystems (
@@ -68,6 +74,8 @@
 
       overlays.default = final: _prev: mkPackages final;
 
+      nixosModules.default = nixosModule;
+
       homeModules.default = homeModule;
       # The older spelling, for consumers that still look for it.
       homeManagerModules.default = homeModule;
@@ -81,6 +89,42 @@
           # A broken template or a dead `@/` link fails the build, so the site
           # cannot go stale unnoticed between pushes to it.
           docs = mkDocs pkgs;
+
+          # The NixOS module evaluates, and the unit it renders keeps the
+          # settings an apply depends on. Driving it is a VM test's job.
+          nixos-module =
+            let
+              nixos = lib.nixosSystem {
+                modules = [
+                  nixosModule
+                  {
+                    nixpkgs.hostPlatform = pkgs.stdenv.hostPlatform.system;
+                    boot.isContainer = true;
+                    system.stateVersion = lib.trivial.release;
+                    services.nixos-update-manager = {
+                      enable = true;
+                      passwordlessGroup = "wheel";
+                    };
+                  }
+                ];
+              };
+              unit =
+                pkgs.writeText "nixos-update-apply@.service"
+                  nixos.config.systemd.units."nixos-update-apply@.service".text;
+              rules = pkgs.writeText "nixos-update-apply.rules" nixos.config.security.polkit.extraConfig;
+            in
+            pkgs.runCommand "nixos-update-manager-nixos-module" { } ''
+              grep -qx 'ExecStart=.*/libexec/nixos-update-apply-unit %i' ${unit}
+              grep -qx 'SuccessExitStatus=4' ${unit}
+              grep -qx 'Type=oneshot' ${unit}
+              grep -qx 'X-RestartIfChanged=false' ${unit}
+              grep -qx 'X-StopOnRemoval=false' ${unit}
+              grep -qx 'CollectMode=inactive-or-failed' ${unit}
+              grep -q 'subject.isInGroup("wheel")' ${rules}
+              mkdir $out
+              cp ${unit} $out/nixos-update-apply@.service
+              cp ${rules} $out/nixos-update-apply.rules
+            '';
 
           # treefmt --ci fails on any file its formatters would change, so
           # `nix flake check` catches what `nix fmt` would have fixed. The tree

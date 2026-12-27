@@ -25,6 +25,7 @@ rustPlatform.buildRustPackage {
       ../Cargo.lock
       ../src
       ../apply-system.sh
+      ../apply-unit.sh
     ];
   };
   cargoLock.lockFile = ../Cargo.lock;
@@ -55,6 +56,12 @@ rustPlatform.buildRustPackage {
     install -Dm555 apply-system.sh $out/libexec/nixos-update-apply-system
     substituteInPlace $out/libexec/nixos-update-apply-system \
       --replace-fail "@nix@" "${nix}"
+
+    # The ExecStart of the NixOS module's nixos-update-apply@.service: splits
+    # the instance name into the helper's two arguments.
+    install -Dm555 apply-unit.sh $out/libexec/nixos-update-apply-unit
+    substituteInPlace $out/libexec/nixos-update-apply-unit \
+      --replace-fail "@helper@" "$out/libexec/nixos-update-apply-system"
   '';
 
   # wrapGAppsHook4 would otherwise wrap both binaries and fight the manual
@@ -63,9 +70,10 @@ rustPlatform.buildRustPackage {
   # not run git or nix.
   dontWrapGApps = true;
 
-  # git and nix are subprocesses of the daemon. run0 (the privilege path) is
-  # deliberately not wrapped in: it must talk to the running system's PID 1,
-  # so the system's own copy from the base PATH is the right one.
+  # git and nix are subprocesses of the daemon. run0 and systemctl (the two
+  # privilege paths) are deliberately not wrapped in: they must talk to the
+  # running system's PID 1, so the system's own copies from the base PATH are
+  # the right ones.
   #
   # The icons are set-default rather than set: this is only the fallback
   # palette, and the home-manager module passes a recoloured set on the command

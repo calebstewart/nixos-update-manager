@@ -40,7 +40,14 @@ in
       type = lib.types.package;
       default = ownPackages.nixos-update-manager;
       defaultText = lib.literalExpression "nixos-update-manager.packages.\${system}.nixos-update-manager";
-      description = "The update-manager package to run.";
+      description = ''
+        The update-manager package to run. The system half of an apply goes
+        through `run0` with this package's helper, unless the host's NixOS
+        configuration imports `nixosModules.default` and enables
+        `services.nixos-update-manager` there: then the daemon starts that
+        module's `nixos-update-apply@.service` instead, and the polkit prompt
+        names the unit and the store path being activated.
+      '';
     };
 
     # The hues are chosen so the temperature says whose turn it is: cool while

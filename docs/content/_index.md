@@ -54,8 +54,9 @@ offers four ways to apply it:
 - *system only*.
 
 A partial apply leaves the other half pending, so you can finish it later from
-the same menu. The system half goes through `run0`, so the privilege prompt is
-your desktop's own polkit agent. Once an update is applied, the lock bump is
+the same menu. The system half goes through `run0`, or through a unit of its own
+when the NixOS module is installed, so the privilege prompt is your desktop's
+own polkit agent — and with the unit, it names the system being activated. Once an update is applied, the lock bump is
 fast-forwarded into `main` — the checkout ends up exactly as if you had run
 `nix flake update` and committed it yourself.
 
@@ -109,7 +110,8 @@ re-check that finds nothing new all leave it where it was.
 ## What it needs
 
 NixOS with flakes, managed from a git checkout; standalone Home-Manager;
-systemd 256 or later for `run0`, with a polkit agent in the session; a
+systemd 256 or later for `run0` (or the NixOS module's unit), with a polkit
+agent in the session; a
 StatusNotifierItem host and a notification daemon. The
 [requirements](@/installation.md#requirements) are spelled out in full on the
 installation page.
