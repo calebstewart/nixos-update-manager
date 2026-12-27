@@ -175,13 +175,12 @@ pub fn status_porcelain(repo: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-/// Why an update cannot proceed, from a porcelain status; `None` when the
-/// checkout is clean.
+/// The changed paths in a porcelain status, the first three by name and the
+/// rest counted: "a, b, c (+2 more)". `None` when the checkout is clean.
 ///
-/// Any change at all blocks, not only `flake.lock`: the worktree builds from
-/// committed `main`, so uncommitted work would be invisible to the build and
-/// then fought over when the lock bump is fast-forwarded back.
-pub fn blocked_reason(porcelain: &str, flake: &Path) -> Option<String> {
+/// Every kind of change counts, untracked files included: the worktree builds
+/// from committed `main`, so none of it is in the update.
+pub fn changes_summary(porcelain: &str) -> Option<String> {
     let names: Vec<&str> = porcelain
         .lines()
         .filter(|line| line.len() > 3)
@@ -198,10 +197,7 @@ pub fn blocked_reason(porcelain: &str, flake: &Path) -> Option<String> {
     } else {
         String::new()
     };
-    Some(format!(
-        "Local changes in {}: {shown}{suffix}",
-        flake.display()
-    ))
+    Some(format!("{shown}{suffix}"))
 }
 
 #[cfg(test)]
@@ -390,20 +386,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_clean_checkout_is_not_blocked() {
-        assert_eq!(blocked_reason("", Path::new("/f")), None);
-        assert_eq!(blocked_reason("\n\n", Path::new("/f")), None);
+    fn a_clean_checkout_has_no_changes() {
+        assert_eq!(changes_summary(""), None);
+        assert_eq!(changes_summary("\n\n"), None);
     }
 
     #[test]
-    fn tracked_and_untracked_changes_both_block() {
+    fn tracked_and_untracked_changes_both_count() {
         assert_eq!(
-            blocked_reason(" M flake.lock\n", Path::new("/home/u/nixos")).as_deref(),
-            Some("Local changes in /home/u/nixos: flake.lock")
+            changes_summary(" M flake.lock\n").as_deref(),
+            Some("flake.lock")
         );
         assert_eq!(
-            blocked_reason("?? modules/new.nix\n", Path::new("/f")).as_deref(),
-            Some("Local changes in /f: modules/new.nix")
+            changes_summary("?? modules/new.nix\n").as_deref(),
+            Some("modules/new.nix")
         );
     }
 
@@ -411,14 +407,14 @@ pub(crate) mod tests {
     fn many_changes_are_summarised() {
         let status = " M a\nA  b\n?? c\nD  d\nR  e -> f\n";
         assert_eq!(
-            blocked_reason(status, Path::new("/f")).as_deref(),
-            Some("Local changes in /f: a, b, c (+2 more)")
+            changes_summary(status).as_deref(),
+            Some("a, b, c (+2 more)")
         );
     }
 
     #[test]
     fn odd_lines_never_panic() {
-        assert_eq!(blocked_reason("M\n??\n x", Path::new("/f")), None);
+        assert_eq!(changes_summary("M\n??\n x"), None);
     }
 
     #[test]

@@ -60,7 +60,11 @@ fresh: \u{2205} \u{2192} 1.0, +2.0 KiB
 ///   logs the input that moved) if that knob exists, else changes nothing;
 ///   `update.fail` makes it fail with that file as its stderr.
 /// - `eval` prints the new roots when the worktree holds `update.lock`,
-///   the old ones otherwise -- so the old side is what `main` has.
+///   the old ones otherwise -- so the old side is what `main` has. An
+///   `.outPath` eval is the baseline, the same way: `@STORE@/<side>-old`
+///   at main's lock, `<side>-new` at the update's. `baseline-<side>`
+///   names another store leaf for main's lock (an unswitched commit), and
+///   `baseline.fail` makes it fail.
 /// - `build --dry-run` prints a two-path plan; a real build reports one
 ///   path done and points the out-link at `@STORE@/<side>-new`, unless
 ///   `build-<side>.hang` (sleep until interrupted) or `build-<side>.fail`
@@ -79,6 +83,17 @@ flake)
   fi
   ;;
 eval)
+  case "$3" in *.outPath)
+    case "$3" in *nixosConfigurations*) side=system ;; *) side=home ;; esac
+    if [ -f "$D/baseline.fail" ]; then echo 'error: the baseline does not evaluate' >&2; exit 1; fi
+    lock=old
+    if [ -f "$D/update.lock" ] && [ "$(cat "${3%%#*}/flake.lock")" = "$(cat "$D/update.lock")" ]; then lock=new; fi
+    leaf="$side-$lock"
+    if [ $lock = old ] && [ -f "$D/baseline-$side" ]; then leaf=$(cat "$D/baseline-$side"); fi
+    printf '%s' "@STORE@/$leaf"
+    exit 0
+    ;;
+  esac
   case "$3" in *systemPackages) side=system ;; *) side=home ;; esac
   if [ -f "$D/update.lock" ] && [ "$(cat "${3%%#*}/flake.lock")" = "$(cat "$D/update.lock")" ]; then
     cat "$D/roots-$side-new.json"
@@ -769,26 +784,156 @@ fn a_quiet_update_superseding_a_built_one_withdraws_its_offer() {
     assert!(!worker.cfg.result_home().exists());
 }
 
-// Blocked.
+// The baseline and the refused apply (#7).
 
-/// A build on a dirty checkout blocks instead of building, and committing
-/// (here: removing) the change lets the next poll put the update back.
+/// A store path for the stand-ins to point at that no check produced: a
+/// generation rolled back to, or one built from uncommitted work.
+fn other_generation(s: &StandIns, leaf: &str) {
+    std::fs::create_dir_all(s.store.join(leaf)).unwrap();
+}
+
+fn dirty(worker: &Worker) -> PathBuf {
+    let path = worker.cfg.flake.join("dirty.txt");
+    std::fs::write(&path, "x\n").unwrap();
+    path
+}
+
+/// The refusal for a dirty checkout under a differing baseline.
+fn revert_refusal(worker: &Worker) -> String {
+    format!(
+        "The running system was not built from committed main, and {} has uncommitted \
+         changes (dirty.txt). Applying would replace whatever is running with main plus the \
+         update. Commit or discard the changes first.",
+        worker.cfg.flake.display()
+    )
+}
+
+/// Uncommitted work is invisible to a check and a build, which read only
+/// committed `main` through the worktree, so neither waits for it.
 #[test]
-fn a_build_on_a_dirty_checkout_blocks_until_it_is_clean() {
-    let (mut worker, log, s) = checked("e2e-blocked-build");
-    let dirty = worker.cfg.flake.join("dirty.txt");
-    std::fs::write(&dirty, "x\n").unwrap();
+fn a_dirty_checkout_still_checks_and_builds() {
+    let (mut worker, log, _repo) = fake_worker("e2e-dirty-check-build");
+    let s = StandIns::new(&worker);
+    s.knob("update.lock", UPDATED_LOCK);
+    dirty(&worker);
 
+    worker.check(Trigger::Manual);
+    assert!(matches!(worker.state, State::UpdatesAvailable(_)));
     worker.build(Trigger::Manual);
 
-    let reason = format!("Local changes in {}: dirty.txt", worker.cfg.flake.display());
+    assert!(pending_of(&worker).built());
+    assert!(!take(&log)
+        .iter()
+        .any(|seen| matches!(seen, Seen::Blocked(_) | Seen::State("Blocked"))));
+    assert_eq!(s.count("nix build --dry-run"), 2);
+}
+
+/// The baseline is what `main` builds at its *own* lock -- not the update's
+/// -- and the bumped lock is back in the worktree afterwards.
+#[test]
+fn a_check_records_the_baseline_at_main_s_lock() {
+    let (worker, _log, s) = checked("e2e-baseline");
+
+    let pending = pending_of(&worker);
+    assert_eq!(
+        pending.baseline,
+        Some(Baseline {
+            system: s.store.join("system-old").display().to_string(),
+            home: s.store.join("home-old").display().to_string(),
+            differs: Vec::new(),
+        })
+    );
+    assert!(!pending.baseline_differs());
+    assert!(pending.baseline_note().is_none());
+    assert_eq!(
+        git::hash_object(&worker.cfg.worktree(), "flake.lock").unwrap(),
+        pending.lock_hash
+    );
+}
+
+/// Done-when: a rollback is reported as a differing baseline.
+#[test]
+fn a_rollback_is_reported_as_a_differing_baseline() {
+    let (mut worker, _log, _repo) = fake_worker("e2e-rollback");
+    let s = StandIns::new(&worker);
+    s.knob("update.lock", UPDATED_LOCK);
+    other_generation(&s, "system-rolled-back");
+    s.point("current-system", "system-rolled-back");
+
+    worker.check(Trigger::Manual);
+
+    let pending = pending_of(&worker);
+    assert_eq!(pending.baseline.unwrap().differs, vec![Scope::System]);
+    assert!(pending_of(&worker)
+        .status_line()
+        .contains("includes other changes"));
+    assert!(pending_of(&worker)
+        .baseline_note()
+        .unwrap()
+        .starts_with("The running system was not built"));
+}
+
+/// Done-when: a commit on `main` that was never switched to is reported as
+/// a differing baseline too -- here, a home change.
+#[test]
+fn an_unswitched_commit_is_reported_as_a_differing_baseline() {
+    let (mut worker, _log, repo) = fake_worker("e2e-unswitched");
+    let s = StandIns::new(&worker);
+    s.knob("update.lock", UPDATED_LOCK);
+    std::fs::write(repo.join("home.nix"), "{ }\n").unwrap();
+    commit_all(&repo, "a home change, not yet switched to");
+    other_generation(&s, "home-main");
+    s.knob("baseline-home", "home-main");
+
+    worker.check(Trigger::Manual);
+
+    let pending = pending_of(&worker);
+    assert_eq!(pending.baseline.clone().unwrap().differs, vec![Scope::Home]);
+    assert!(pending
+        .baseline_note()
+        .unwrap()
+        .starts_with("The running home configuration was not built"));
+}
+
+/// What is running can move under an update without `main` moving, so an
+/// unchanged re-check compares again.
+#[test]
+fn a_re_check_notices_a_rollback_under_an_unchanged_update() {
+    let (mut worker, _log, s) = checked("e2e-recheck-rollback");
+    assert!(!pending_of(&worker).baseline_differs());
+    other_generation(&s, "system-rolled-back");
+    s.point("current-system", "system-rolled-back");
+
+    worker.check(Trigger::Manual);
+
+    assert!(pending_of(&worker).baseline_differs());
+}
+
+/// Done-when: the revert case refuses the apply and says why, before run0
+/// is ever asked; once the change is gone the next poll puts the update back.
+#[test]
+fn an_apply_that_would_revert_live_work_is_refused() {
+    let (mut worker, log, s) = built("e2e-refused-revert");
+    other_generation(&s, "system-from-dirty-tree");
+    s.point("current-system", "system-from-dirty-tree");
+    let path = dirty(&worker);
+
+    worker.apply(ApplyMode::Full);
+
     assert_eq!(
         take(&log),
-        vec![Seen::Blocked(reason), Seen::State("Blocked")]
+        vec![
+            Seen::Blocked(revert_refusal(&worker)),
+            Seen::State("Blocked")
+        ]
     );
-    assert_eq!(s.count("nix build"), 1, "only the check's dry run");
+    assert_eq!(s.count("run0"), 0);
+    assert_eq!(
+        s.link("current-system"),
+        s.store.join("system-from-dirty-tree")
+    );
 
-    std::fs::remove_file(&dirty).unwrap();
+    std::fs::remove_file(&path).unwrap();
     worker.schedule.blocked_poll = Some(Instant::now());
     worker.tick();
 
@@ -796,7 +941,110 @@ fn a_build_on_a_dirty_checkout_blocks_until_it_is_clean() {
         take(&log),
         vec![Seen::State("Idle"), Seen::State("UpdatesAvailable")]
     );
-    assert!(!pending_of(&worker).built());
+    assert!(pending_of(&worker).built());
+}
+
+/// Guards against a wrong fix that notifies on every refusal: a second
+/// apply while still refused re-polls without nagging.
+#[test]
+fn a_second_refused_apply_does_not_notify_again() {
+    let (mut worker, log, s) = built("e2e-refused-twice");
+    other_generation(&s, "system-rolled-back");
+    s.point("current-system", "system-rolled-back");
+    dirty(&worker);
+    worker.apply(ApplyMode::Full);
+    take(&log);
+
+    worker.apply(ApplyMode::Full);
+
+    assert_eq!(take(&log), vec![Seen::State("Blocked")]);
+    assert_eq!(s.count("run0"), 0);
+}
+
+/// When the system runs exactly what `main` builds, uncommitted work is
+/// not live, and the update leaves it where it is: the apply goes ahead.
+#[test]
+fn a_dirty_checkout_with_a_matching_baseline_applies() {
+    let (mut worker, log, s) = built("e2e-dirty-applies");
+    let path = dirty(&worker);
+
+    worker.apply(ApplyMode::Full);
+
+    assert_eq!(
+        take(&log),
+        applied(Seen::Info("Update applied".into(), SUMMARY.into()))
+    );
+    assert_eq!(s.link("current-system"), s.store.join("system-new"));
+    assert_eq!(main_lock(&worker), updated_lock_hash(&worker));
+    assert!(path.exists());
+}
+
+/// A modified `flake.lock` is refused even when nothing else is in doubt:
+/// the merge back would fast-forward the checked lock over it.
+#[test]
+fn a_modified_lock_refuses_the_apply_even_with_a_matching_baseline() {
+    let (mut worker, log, s) = built("e2e-refused-lock");
+    std::fs::write(worker.cfg.flake.join("flake.lock"), "by hand\n").unwrap();
+
+    worker.apply(ApplyMode::Full);
+
+    let seen = take(&log);
+    assert_eq!(seen.last(), Some(&Seen::State("Blocked")));
+    assert!(
+        matches!(&seen[0], Seen::Blocked(reason) if reason.starts_with("flake.lock has uncommitted changes")),
+        "{seen:?}"
+    );
+    assert_eq!(s.count("run0"), 0);
+}
+
+/// A baseline that will not evaluate does not fail the check; it is
+/// unknown, and an apply from a dirty checkout treats unknown as differing.
+#[test]
+fn an_unknown_baseline_refuses_a_dirty_apply_only() {
+    let (mut worker, log, _repo) = fake_worker("e2e-baseline-unknown");
+    let s = StandIns::new(&worker);
+    s.knob("update.lock", UPDATED_LOCK);
+    s.knob("baseline.fail", "");
+    worker.check(Trigger::Manual);
+    assert!(pending_of(&worker).baseline.is_none());
+    assert!(!pending_of(&worker).baseline_differs());
+    worker.build(Trigger::Manual);
+    take(&log);
+    dirty(&worker);
+
+    worker.apply(ApplyMode::Full);
+
+    let seen = take(&log);
+    assert!(
+        matches!(&seen[0], Seen::Blocked(reason) if reason.starts_with("The running system could not be compared")),
+        "{seen:?}"
+    );
+    assert_eq!(s.count("run0"), 0);
+}
+
+/// A check never blocks, including one asked for while an apply is refused:
+/// it starts from the refused update, which it finds unchanged.
+#[test]
+fn a_check_while_an_apply_is_refused_runs() {
+    let (mut worker, log, s) = built("e2e-refused-check");
+    other_generation(&s, "system-rolled-back");
+    s.point("current-system", "system-rolled-back");
+    dirty(&worker);
+    worker.apply(ApplyMode::Full);
+    take(&log);
+
+    worker.check(Trigger::Manual);
+
+    let seen = take(&log);
+    assert_eq!(
+        &seen[..2],
+        &[Seen::State("Idle"), Seen::State("UpdatesAvailable")]
+    );
+    assert!(seen.contains(&Seen::State("Checking")));
+    assert_eq!(seen.last(), Some(&Seen::State("UpdatesAvailable")));
+    let pending = pending_of(&worker);
+    assert!(pending.built(), "the unchanged update keeps its build");
+    assert!(pending.baseline_differs());
 }
 
 // Build.

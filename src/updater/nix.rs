@@ -71,6 +71,13 @@ pub fn eval_roots(installable: &str) -> Result<Vec<Root>> {
     roots::parse(&nix(&["eval", "--json", installable, "--apply", roots::APPLY])?.stdout)
 }
 
+/// The out path a derivation would have, from evaluation alone: nothing is
+/// built or fetched.
+pub fn eval_out_path(installable: &str) -> Result<String> {
+    let attr = format!("{installable}.outPath");
+    Ok(nix(&["eval", "--raw", &attr])?.stdout.trim().to_string())
+}
+
 pub enum BuildOutcome {
     Built(PathBuf),
     Cancelled(CancelReason),

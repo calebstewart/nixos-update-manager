@@ -82,7 +82,7 @@ impl UpdateTray {
             State::Building(progress) => progress.line(),
             State::Applying => "Applying updates\u{2026}".to_string(),
             State::Error { .. } => "Error \u{2014} see tooltip".to_string(),
-            State::Blocked { .. } => "Blocked by local changes".to_string(),
+            State::Blocked { .. } => "Apply blocked by local changes".to_string(),
         }
     }
 
@@ -152,18 +152,22 @@ impl ksni::Tray for UpdateTray {
 
     fn tool_tip(&self) -> ksni::ToolTip {
         let description = match &self.state {
-            State::UpdatesAvailable(p) if p.built() => p.summary.breakdown(),
             State::UpdatesAvailable(p) => {
-                let plan = p
-                    .plan
-                    .map(|plan| plan.describe())
-                    .unwrap_or_else(|| "Build plan unavailable".to_string());
-                format!("{}\n{plan}", p.summary.breakdown())
+                let mut lines = vec![p.summary.breakdown()];
+                if !p.built() {
+                    lines.push(
+                        p.plan
+                            .map(|plan| plan.describe())
+                            .unwrap_or_else(|| "Build plan unavailable".to_string()),
+                    );
+                }
+                lines.extend(p.baseline_note());
+                lines.join("\n")
             }
             State::Building(progress) => progress.detail(),
             State::Error { message } => message.clone(),
             State::Blocked { reason } => {
-                format!("{reason}\nCommit or discard them; the tray clears itself.")
+                format!("{reason}\nThe tray clears itself once that is done.")
             }
             _ => self.status_line(),
         };

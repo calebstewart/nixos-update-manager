@@ -95,7 +95,7 @@ fn main() -> Result<()> {
     worker.restore();
 
     // The timeout is the worker's own schedule: the periodic check, if one is
-    // configured, and the re-poll of a blocked checkout. Everything else is
+    // configured, and the re-poll of a refused apply. Everything else is
     // driven by commands.
     loop {
         match rx.recv_timeout(worker.next_wakeup()) {
