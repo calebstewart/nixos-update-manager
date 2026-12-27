@@ -11,6 +11,27 @@ use crate::{ApplyMode, Command};
 
 const APP_NAME: &str = "NixOS Updates";
 
+/// The id of the desktop entry the home module installs, and of the Strata
+/// tile. Servers match their per-app rules (and Strata its name and grouping)
+/// on it, so every notification names it.
+const DESKTOP_ENTRY: &str = "art.calebstew.NixOSUpdateManager";
+
+/// Strata draws the tile for these two, and does not draw the `value` hint, so
+/// on it the banner is noise and the progress bar is a toast stuck at its
+/// first frame. The "Applying updates" banner stays: it says why the run0
+/// prompt appeared.
+fn shown_on_strata(icon: Icon) -> bool {
+    icon != Icon::Checking
+}
+
+/// The urgency of the offer (`Build` / `Apply now`). A scheduled find on
+/// Strata goes to the notification centre already read: no toast, no sound,
+/// at whatever hour the interval lands. A manual check has someone waiting for
+/// the answer, so it keeps the default.
+fn offer_urgency(strata: bool, scheduled: bool) -> Option<Urgency> {
+    (strata && scheduled).then_some(Urgency::Low)
+}
+
 /// How long a terminal outcome nobody takes down stays up.
 const INFO_TIMEOUT: u32 = 5000;
 
@@ -176,6 +197,8 @@ pub struct Notifier {
     /// Notifications asked for before a notification server is on the bus wait
     /// here; see [`Gate`].
     server: Gate,
+    /// Running under `--frontend strata`; see [`shown_on_strata`].
+    strata: bool,
     /// How many times `progress` got as far as asking the server. Without a
     /// bus a refused show and a skipped one both return `None`, so the tests
     /// need this to tell them apart.
@@ -368,15 +391,16 @@ impl ProgressNotification {
 }
 
 impl Notifier {
-    pub fn new(tx: Sender<Command>, icons: Arc<Icons>) -> Self {
+    pub fn new(tx: Sender<Command>, icons: Arc<Icons>, strata: bool) -> Self {
         Self::with_gate(
             tx,
             icons,
             Gate::start(server_present, SERVER_POLL, SERVER_WAIT),
+            strata,
         )
     }
 
-    fn with_gate(tx: Sender<Command>, icons: Arc<Icons>, server: Gate) -> Self {
+    fn with_gate(tx: Sender<Command>, icons: Arc<Icons>, server: Gate, strata: bool) -> Self {
         Self {
             tx,
             icons,
@@ -384,6 +408,7 @@ impl Notifier {
             pending: Slot::default(),
             failure: Slot::default(),
             server,
+            strata,
             #[cfg(test)]
             progress_shows: Default::default(),
         }
@@ -397,7 +422,8 @@ impl Notifier {
         n.appname(APP_NAME)
             .summary(summary)
             .body(body)
-            .icon(&icons.notify_icon(icon));
+            .icon(&icons.notify_icon(icon))
+            .hint(Hint::DesktopEntry(DESKTOP_ENTRY.into()));
         n
     }
 
@@ -416,6 +442,11 @@ impl Notifier {
     /// stage that is over has no business in the notification centre either:
     /// closing it should leave nothing behind.
     pub fn status(&self, icon: Icon, summary: &str, body: &str) {
+        if self.strata && !shown_on_strata(icon) {
+            // Nothing shown, so the slot stays empty and `clear_status` has
+            // nothing to close.
+            return;
+        }
         let mut n = Self::base(&self.icons, icon, summary, body);
         n.timeout(Timeout::Never).hint(Hint::Transient(true));
         let slot = self.status.clone();
@@ -463,6 +494,10 @@ impl Notifier {
     /// server is on the bus yet: the handle is returned synchronously, so this
     /// cannot be held back by the [`Gate`].
     pub fn progress(&self, progress: &Progress) -> Option<ProgressNotification> {
+        if self.strata {
+            log::info!("build progress is shown in the Strata tile only");
+            return None;
+        }
         if !self.server.is_open() {
             log::info!("no notification server yet; build progress is shown in the tray only");
             return None;
@@ -549,7 +584,7 @@ impl Notifier {
     /// One update, one notification: showing the built shape closes the unbuilt
     /// one it supersedes, because both live in the same slot. Held back by the
     /// [`Gate`] until a server is on the bus.
-    pub fn updates_available(&self, pending: &PendingUpdate) {
+    pub fn updates_available(&self, pending: &PendingUpdate, scheduled: bool) {
         let built = pending.built();
         let (summary, mut body, action_label) = if built {
             (
@@ -580,12 +615,16 @@ impl Notifier {
         let icons = self.icons.clone();
         let slot = self.pending.clone();
         let epoch = slot.epoch();
+        let urgency = offer_urgency(self.strata, scheduled);
         self.server.run(move || {
             std::thread::spawn(move || {
                 let actions = actions_supported();
 
                 let mut n = Self::base(&icons, Icon::UpdatesAvailable, summary, &body);
                 n.timeout(Timeout::Never);
+                if let Some(urgency) = urgency {
+                    n.urgency(urgency);
+                }
                 if actions {
                     n.action("go", action_label);
                 }
@@ -638,7 +677,7 @@ pub trait Notify {
     fn progress(&self, progress: &Progress) -> Option<Box<dyn ProgressDisplay>>;
     fn failure(&self, summary: String, body: String);
     fn clear_failure(&self);
-    fn updates_available(&self, pending: &PendingUpdate);
+    fn updates_available(&self, pending: &PendingUpdate, scheduled: bool);
     fn clear_pending(&self);
     fn close_all(&self);
 }
@@ -696,8 +735,8 @@ impl Notify for Notifier {
         Notifier::clear_failure(self);
     }
 
-    fn updates_available(&self, pending: &PendingUpdate) {
-        Notifier::updates_available(self, pending);
+    fn updates_available(&self, pending: &PendingUpdate, scheduled: bool) {
+        Notifier::updates_available(self, pending, scheduled);
     }
 
     fn clear_pending(&self) {
@@ -835,7 +874,7 @@ mod tests {
 
     fn notifier(gate: Gate) -> Notifier {
         let (tx, _rx) = std::sync::mpsc::channel();
-        Notifier::with_gate(tx, Arc::new(Icons::load(None)), gate)
+        Notifier::with_gate(tx, Arc::new(Icons::load(None)), gate, false)
     }
 
     fn pending() -> PendingUpdate {
@@ -879,7 +918,7 @@ mod tests {
         queued("status");
         notifier.failure("a".into(), "b".into());
         queued("failure");
-        notifier.updates_available(&pending());
+        notifier.updates_available(&pending(), false);
         queued("updates_available");
 
         assert!(
@@ -974,7 +1013,7 @@ mod tests {
         let up = Arc::new(AtomicBool::new(false));
         let gate = flag_gate(&up);
         let notifier = notifier(gate.clone());
-        notifier.updates_available(&pending());
+        notifier.updates_available(&pending(), false);
         notifier.clear_pending();
         assert_eq!(gate.queued(), 1);
 
@@ -987,10 +1026,48 @@ mod tests {
         let up = Arc::new(AtomicBool::new(false));
         let gate = flag_gate(&up);
         let notifier = notifier(gate.clone());
-        notifier.updates_available(&pending());
+        notifier.updates_available(&pending(), false);
 
         up.store(true, Ordering::SeqCst);
         wait_until(|| notifier.pending.lock().attempts == 1);
         assert_eq!(notifier.pending.lock().attempts, 1);
+    }
+
+    #[test]
+    fn strata_skips_the_checking_banner_and_keeps_the_others() {
+        assert!(!shown_on_strata(Icon::Checking));
+        assert!(shown_on_strata(Icon::Applying));
+        assert!(shown_on_strata(Icon::UpdatesAvailable));
+    }
+
+    #[test]
+    fn only_a_scheduled_find_on_strata_is_low_urgency() {
+        assert_eq!(offer_urgency(true, true), Some(Urgency::Low));
+        assert_eq!(offer_urgency(true, false), None);
+        assert_eq!(offer_urgency(false, true), None);
+        assert_eq!(offer_urgency(false, false), None);
+    }
+
+    #[test]
+    fn every_notification_names_the_desktop_entry() {
+        let n = Notifier::base(&Icons::load(None), Icon::Error, "a", "b");
+        assert!(n.hints.contains(&Hint::DesktopEntry(
+            "art.calebstew.NixOSUpdateManager".into()
+        )));
+    }
+
+    #[test]
+    fn on_strata_the_banner_and_progress_are_never_asked_of_a_server() {
+        let gate = flag_gate(&Arc::new(AtomicBool::new(true)));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let notifier = Notifier::with_gate(tx, Arc::new(Icons::load(None)), gate, true);
+        notifier.status(Icon::Checking, "a", "b");
+        assert!(notifier.progress(&Progress::default()).is_none());
+        assert_eq!(
+            notifier
+                .progress_shows
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 }

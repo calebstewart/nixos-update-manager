@@ -455,7 +455,10 @@ fn a_check_that_moves_the_lock_offers_an_unbuilt_update() {
             Seen::ClearStatus,
             Seen::ClearFailure,
             Seen::HasError(false),
-            Seen::UpdatesAvailable { built: false },
+            Seen::UpdatesAvailable {
+                built: false,
+                scheduled: false
+            },
             Seen::State("UpdatesAvailable"),
         ]
     );
@@ -550,7 +553,10 @@ fn a_re_check_after_main_moves_is_a_new_update() {
             Seen::ClearStatus,
             Seen::ClearFailure,
             Seen::HasError(false),
-            Seen::UpdatesAvailable { built: false },
+            Seen::UpdatesAvailable {
+                built: false,
+                scheduled: false
+            },
             Seen::State("UpdatesAvailable"),
         ]
     );
@@ -586,7 +592,10 @@ fn a_scheduled_check_under_auto_build_announces_only_the_built_update() {
             Seen::State("Building"),
             Seen::ClearFailure,
             Seen::HasError(false),
-            Seen::UpdatesAvailable { built: true },
+            Seen::UpdatesAvailable {
+                built: true,
+                scheduled: true
+            },
             Seen::State("UpdatesAvailable"),
         ]
     );
@@ -621,7 +630,10 @@ fn announcing_check() -> Vec<Seen> {
         Seen::ClearStatus,
         Seen::ClearFailure,
         Seen::HasError(false),
-        Seen::UpdatesAvailable { built: false },
+        Seen::UpdatesAvailable {
+            built: false,
+            scheduled: true,
+        },
         Seen::State("UpdatesAvailable"),
     ]
 }
@@ -666,7 +678,10 @@ fn a_manual_check_that_moves_only_quiet_inputs_still_reports() {
             Seen::ClearStatus,
             Seen::ClearFailure,
             Seen::HasError(false),
-            Seen::UpdatesAvailable { built: false },
+            Seen::UpdatesAvailable {
+                built: false,
+                scheduled: false
+            },
             Seen::State("UpdatesAvailable"),
         ]
     );
@@ -1113,7 +1128,10 @@ fn a_build_builds_both_closures_and_offers_the_apply() {
             Seen::ProgressClosed,
             Seen::ClearFailure,
             Seen::HasError(false),
-            Seen::UpdatesAvailable { built: true },
+            Seen::UpdatesAvailable {
+                built: true,
+                scheduled: false
+            },
             Seen::State("UpdatesAvailable"),
         ]
     );
@@ -1728,7 +1746,10 @@ fn quiet_movement_on_top_of_an_unannounced_auto_build_update_still_notifies() {
     worker.check(Trigger::Scheduled);
 
     let second = quiet(take(&log));
-    assert!(second.contains(&Seen::UpdatesAvailable { built: true }));
+    assert!(second.contains(&Seen::UpdatesAvailable {
+        built: true,
+        scheduled: true
+    }));
     assert!(pending_of(&worker).built());
 }
 
@@ -1905,7 +1926,10 @@ fn a_remote_that_is_ahead_is_adopted_instead_of_updating_the_lock() {
             Seen::ClearStatus,
             Seen::ClearFailure,
             Seen::HasError(false),
-            Seen::UpdatesAvailable { built: false },
+            Seen::UpdatesAvailable {
+                built: false,
+                scheduled: false
+            },
             Seen::State("UpdatesAvailable"),
         ]
     );
@@ -2055,7 +2079,10 @@ fn an_unreachable_remote_leaves_the_check_local() {
 
     worker.check(Trigger::Manual);
 
-    assert!(take(&log).contains(&Seen::UpdatesAvailable { built: false }));
+    assert!(take(&log).contains(&Seen::UpdatesAvailable {
+        built: false,
+        scheduled: false
+    }));
     assert!(worker.last_error.is_none());
     assert_eq!(s.count("nix flake update"), 1);
     assert_eq!(pending_of(&worker).adopted, None);

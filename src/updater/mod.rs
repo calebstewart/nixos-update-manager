@@ -723,7 +723,7 @@ impl Worker {
                         self.notifier.clear_pending();
                     }
                 } else if !auto {
-                    self.notifier.updates_available(&pending);
+                    self.notifier.updates_available(&pending, !manual);
                 }
                 self.set_state(State::UpdatesAvailable(pending));
                 if auto {
@@ -1098,7 +1098,8 @@ impl Worker {
                 }
                 self.set_last_error(None);
                 if announce {
-                    self.notifier.updates_available(&built);
+                    self.notifier
+                        .updates_available(&built, trigger == Trigger::Scheduled);
                 }
                 self.set_state(State::UpdatesAvailable(built));
             }
@@ -2466,6 +2467,7 @@ mod tests {
         ClearFailure,
         UpdatesAvailable {
             built: bool,
+            scheduled: bool,
         },
         ClearPending,
         CloseAll,
@@ -2557,9 +2559,10 @@ mod tests {
         fn clear_failure(&self) {
             self.0.lock().unwrap().push(Seen::ClearFailure);
         }
-        fn updates_available(&self, pending: &PendingUpdate) {
+        fn updates_available(&self, pending: &PendingUpdate, scheduled: bool) {
             self.0.lock().unwrap().push(Seen::UpdatesAvailable {
                 built: pending.built(),
+                scheduled,
             });
         }
         fn clear_pending(&self) {

@@ -115,7 +115,7 @@ fn main() -> Result<()> {
         Box::new(start_tray())
     };
 
-    let notifier = notify::Notifier::new(tx.clone(), icons);
+    let notifier = notify::Notifier::new(tx.clone(), icons, cfg.frontend.is_strata());
     let reviewer = review_dialog.map(|dialog| review::Reviewer::new(tx, dialog));
     let mut worker = updater::Worker::new(cfg, Box::new(notifier), frontend, reviewer, canceller);
     worker.restore();
