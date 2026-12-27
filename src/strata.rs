@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use nixos_update_manager::{human_bytes, ApplyMode, BuildPlan};
 
 use crate::cancel::{CancelReason, Canceller};
+use crate::control;
 use crate::state::{PendingUpdate, Progress, State};
 use crate::tray::UpdateTray;
 use crate::ui::Ui;
@@ -748,12 +749,18 @@ impl Ui for StrataUi {
 /// Starts the tray item the tile falls back to.
 pub type TrayFactory = Box<dyn FnMut() -> ksni::Handle<UpdateTray> + Send>;
 
-pub fn spawn(tx: Sender<Command>, canceller: Canceller, view: View, tray: TrayFactory) -> StrataUi {
+pub fn spawn(
+    tx: Sender<Command>,
+    canceller: Canceller,
+    view: View,
+    tray: TrayFactory,
+    control: control::Server,
+) -> StrataUi {
     let (events, rx) = mpsc::channel();
     let forward = events.clone();
     std::thread::Builder::new()
         .name("strata-tile".into())
-        .spawn(move || run(rx, forward, tx, canceller, view, tray))
+        .spawn(move || run(rx, forward, tx, canceller, view, tray, control))
         .expect("spawning the strata tile thread");
     StrataUi { tx: events }
 }
@@ -796,12 +803,13 @@ fn run(
     canceller: Canceller,
     view: View,
     factory: TrayFactory,
+    control: control::Server,
 ) {
     let mut fallback = Fallback {
         factory,
         handle: None,
     };
-    let (bus, owner) = match DbusTiles::connect(events) {
+    let (bus, owner, owns_name) = match DbusTiles::connect(events) {
         Ok(connected) => connected,
         Err(err) => {
             log::warn!("strata: no session bus ({err}); using the tray item");
@@ -809,10 +817,18 @@ fn run(
             return tray_only(rx, view, fallback);
         }
     };
+    // The control interface has to share this connection: it is the one
+    // that owns the name, and a name belongs to one connection.
+    if owns_name {
+        control.attach(&bus.conn);
+    }
     let mut controller = Controller::new(bus, view, tx, canceller, owner, Instant::now());
     loop {
         if let Err(err) = controller.bus.conn.process(POLL) {
             log::warn!("strata: reading the bus failed: {err}");
+        }
+        if owns_name {
+            control.flush(&controller.bus.conn);
         }
         let now = Instant::now();
         while let Ok(event) = rx.try_recv() {
@@ -880,18 +896,35 @@ impl DbusTiles {
     /// Own [`APP_ID`], subscribe to the Strata name's owner and to its
     /// signals, then ask who owns it now -- in that order, so no change in
     /// between is missed.
-    fn connect(events: Sender<Event>) -> Result<(Self, Option<String>), dbus::Error> {
+    ///
+    /// The third value is whether the name is ours, which is also whether
+    /// this connection serves the control interface.
+    fn connect(events: Sender<Event>) -> Result<(Self, Option<String>, bool), dbus::Error> {
         use dbus::arg::{RefArg, Variant};
+        use dbus::blocking::stdintf::org_freedesktop_dbus::RequestNameReply;
         use dbus::channel::MatchingReceiver;
         use dbus::message::MatchRule;
 
         let conn = dbus::blocking::Connection::new_session()?;
         // Strata checks the app id against the names this connection owns.
         // Without it, Register fails with UnknownApp and the tray stands in.
-        match conn.request_name(APP_ID, false, false, true) {
-            Ok(reply) => log::debug!("strata: {APP_ID}: {reply:?}"),
-            Err(err) => log::warn!("strata: could not own {APP_ID}: {err}"),
-        }
+        let owns_name = match conn.request_name(APP_ID, false, false, true) {
+            Ok(reply @ (RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner)) => {
+                log::debug!("strata: {APP_ID}: {reply:?}");
+                true
+            }
+            Ok(reply) => {
+                log::warn!(
+                    "strata: {APP_ID} is taken ({reply:?}), another daemon is running; \
+                     no control interface"
+                );
+                false
+            }
+            Err(err) => {
+                log::warn!("strata: could not own {APP_ID}: {err}; no control interface");
+                false
+            }
+        };
 
         conn.add_match_no_cb(&format!(
             "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',\
@@ -954,7 +987,7 @@ impl DbusTiles {
             .method_call("org.freedesktop.DBus", "GetNameOwner", (NAME,))
             .map(|(owner,): (String,)| owner)
             .ok();
-        Ok((Self { conn }, owner))
+        Ok((Self { conn }, owner, owns_name))
     }
 
     fn call<R: dbus::arg::ReadAll, A: dbus::arg::AppendAll>(

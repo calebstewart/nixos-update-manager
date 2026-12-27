@@ -1,5 +1,7 @@
 mod cancel;
+mod client;
 mod config;
+mod control;
 mod icons;
 mod notify;
 mod review;
@@ -21,8 +23,9 @@ use clap::Parser;
 /// Defined in the shared library because the review dialog renders these too.
 pub use nixos_update_manager::ApplyMode;
 
-/// Requests handled by the worker loop. The tray menu, the notification action
-/// threads and the review dialog's reader thread only ever send these; all real
+/// Requests handled by the worker loop. The tray menu, the Strata tile, the
+/// notification action threads, the review dialog's reader thread and the
+/// control interface (`Check` and `Build` only) only ever send these; all real
 /// work happens on the main thread, so a check, a build and an apply can never
 /// overlap.
 ///
@@ -46,9 +49,15 @@ pub enum Command {
 }
 
 fn main() -> Result<()> {
+    let args = config::Args::parse();
+    // A subcommand is a client of the running daemon, not a daemon.
+    if let Some(request) = args.request.clone() {
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+        std::process::exit(client::run(request));
+    }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
-    let cfg = config::Args::parse().resolve()?;
+    let cfg = args.resolve()?;
     log::info!(
         "flake={} host={} user={} branch={} cache={}",
         cfg.flake.display(),
@@ -106,6 +115,9 @@ fn main() -> Result<()> {
             handle
         }
     };
+    // The control interface (#16), on the bus name both frontends own: from
+    // the tile's own connection on Strata, from one of its own on the tray.
+    let (control_ui, control) = control::new(tx.clone());
     let frontend: Box<dyn ui::Ui> = if cfg.frontend.is_strata() {
         log::info!(
             "frontend: Strata tile {}/{}",
@@ -117,10 +129,13 @@ fn main() -> Result<()> {
             canceller.clone(),
             strata::View::new(troubleshoot_available, review_dialog.is_some()),
             Box::new(start_tray),
+            control,
         ))
     } else {
+        control::spawn(control);
         Box::new(start_tray())
     };
+    let frontend = Box::new(ui::Fanout(vec![frontend, Box::new(control_ui)]));
 
     let notifier = notify::Notifier::new(tx.clone(), icons, cfg.frontend.is_strata());
     let reviewer = review_dialog.map(|dialog| review::Reviewer::new(tx, dialog));
