@@ -1588,7 +1588,10 @@ impl Worker {
         let log = self.cfg.home_activation_log();
         // `%` starts a unit specifier; anything else in the path is literal.
         let target = log.display().to_string().replace('%', "%%");
-        let status = Command::new(systemd_run())
+        // A file left by an earlier activation must not be quoted as this
+        // one's output when `systemd-run` fails before the unit starts.
+        let _ = std::fs::remove_file(&log);
+        let output = Command::new(systemd_run())
             .args([
                 "--user",
                 "--wait",
@@ -1601,15 +1604,21 @@ impl Worker {
             .arg("--property=StandardError=inherit")
             .arg(home_path.join("activate"))
             .stdin(Stdio::null())
-            .status()
+            // Only the client's own errors (a unit that could not be
+            // started) arrive here; the unit's output is in the file.
+            .output()
             .context("failed to run home activation")?;
-        if !status.success() {
-            let output = std::fs::read_to_string(&log).unwrap_or_default();
+        if !output.status.success() {
+            let activation = std::fs::read_to_string(&log).unwrap_or_default();
             bail!(
                 "home activation failed (retry an apply that includes home; completed \
-                 parts are skipped). The last lines of {}:\n{}",
+                 parts are skipped). {}The last lines of {}:\n{}",
+                match String::from_utf8_lossy(&output.stderr).trim() {
+                    "" => String::new(),
+                    client => format!("systemd-run: {client}\n"),
+                },
                 log.display(),
-                tail(output.trim(), 40)
+                tail(activation.trim(), 40)
             );
         }
         Ok(())
