@@ -233,12 +233,12 @@ nixos-update-manager --flake PATH [--branch NAME] [--main-branch NAME] [--host N
 | `--flake PATH` | `NIXOS_UPDATE_FLAKE` | *required* |
 | `--host NAME` | `NIXOS_UPDATE_HOST` | the machine's hostname |
 | `--user NAME` | `NIXOS_UPDATE_USER` | `$USER` |
-| `--branch NAME` | — | `nixos-update` |
+| `--branch NAME` | `NIXOS_UPDATE_BRANCH` | `nixos-update` |
 | `--main-branch NAME` | `NIXOS_UPDATE_MAIN_BRANCH` | `main` |
-| `--cache-dir DIR` | — | `$XDG_CACHE_HOME/nixos-update-manager` |
+| `--cache-dir DIR` | `NIXOS_UPDATE_CACHE_DIR` | `$XDG_CACHE_HOME/nixos-update-manager` |
 | `--icon-dir DIR` | `NIXOS_UPDATE_ICON_DIR` | set by the package's wrapper |
 | `--terminal CMD` | `NIXOS_UPDATE_TERMINAL` | `$TERMINAL` |
-| `--terminal-arg ARG` | — | `-e`, repeatable; `--terminal-arg ""` for none |
+| `--terminal-arg ARG` | `NIXOS_UPDATE_TERMINAL_ARG` (comma-separated) | `-e`, repeatable; `--terminal-arg ""` for none |
 | `--editor CMD` | `NIXOS_UPDATE_EDITOR` | `$EDITOR`, then `nvim` |
 | `--claude PATH` | `NIXOS_UPDATE_CLAUDE` | `claude` from `PATH` |
 | `--review-dialog PATH` | `NIXOS_UPDATE_REVIEW_DIALOG` | `nixos-update-review` beside the daemon |
@@ -253,5 +253,7 @@ built under one hostname, say.
 
 Passing any `--terminal-arg` replaces the default rather than adding to it, so
 a terminal that takes its command positionally is spelled `--terminal-arg ""`;
-the empty argument is dropped rather than passed on. In the module that is
+the empty argument is dropped rather than passed on. The environment variable
+separates arguments with commas, and the flag splits on them too, so an
+argument cannot itself contain a comma. In the module that is
 `terminalArgs = [ ]`.
