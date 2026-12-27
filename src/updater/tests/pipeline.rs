@@ -1047,6 +1047,52 @@ fn a_check_while_an_apply_is_refused_runs() {
     assert!(pending.baseline_differs());
 }
 
+/// A half that already runs the update's own build is a partial apply, not
+/// drift: finishing it from a dirty checkout is not refused.
+#[test]
+fn a_partial_apply_is_not_drift_and_finishes_from_a_dirty_checkout() {
+    let (mut worker, log, s) = built("e2e-partial-dirty");
+    worker.apply(ApplyMode::SystemOnly);
+    take(&log);
+    dirty(&worker);
+
+    worker.apply(ApplyMode::HomeOnly);
+
+    assert_eq!(
+        take(&log),
+        applied(Seen::Info("Update applied".into(), SUMMARY.into()))
+    );
+    assert_eq!(s.home_profile(), s.store.join("home-new"));
+}
+
+/// What is running can move while the daemon is down: a restore compares
+/// again rather than trusting the persisted comparison.
+#[test]
+fn a_restore_notices_a_rollback_while_the_daemon_was_down() {
+    let (worker, _log, s) = built("e2e-restore-rollback");
+    assert!(!pending_of(&worker).baseline_differs());
+    other_generation(&s, "system-rolled-back");
+    s.point("current-system", "system-rolled-back");
+
+    let (mut worker, _log) = restart(&worker);
+    worker.restore();
+
+    assert!(pending_of(&worker).baseline_differs());
+}
+
+/// And so does the build, which can take long enough for a rollback.
+#[test]
+fn a_build_compares_the_baseline_again() {
+    let (mut worker, _log, s) = checked("e2e-build-rollback");
+    other_generation(&s, "system-rolled-back");
+    s.point("current-system", "system-rolled-back");
+
+    worker.build(Trigger::Manual);
+
+    assert!(pending_of(&worker).built());
+    assert!(pending_of(&worker).baseline_differs());
+}
+
 // Build.
 
 #[test]
