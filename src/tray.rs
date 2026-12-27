@@ -98,23 +98,7 @@ impl UpdateTray {
     }
 
     fn status_line(&self) -> String {
-        match &self.state {
-            // Before the first check -- which is also where a daemon the
-            // apply restarted comes up -- there is nothing to say "up to
-            // date" about, but the restart still stands.
-            State::Idle if self.restart_pending => "Restart pending".to_string(),
-            State::Idle => "No check performed yet".to_string(),
-            State::Checking => "Checking for updates\u{2026}".to_string(),
-            State::UpToDate { .. } if self.restart_pending => {
-                "Up to date \u{00b7} restart pending".to_string()
-            }
-            State::UpToDate { checked_at } => format!("Up to date (checked {checked_at})"),
-            State::UpdatesAvailable(p) => p.status_line(),
-            State::Building(progress) => progress.line(),
-            State::Applying => "Applying updates\u{2026}".to_string(),
-            State::Error { .. } => "Error \u{2014} see tooltip".to_string(),
-            State::Blocked { .. } => "Apply blocked by local changes".to_string(),
-        }
+        status_line(&self.state, self.restart_pending)
     }
 
     fn tool_tip_text(&self) -> String {
@@ -164,6 +148,28 @@ impl UpdateTray {
             self.state,
             State::Checking | State::Building(_) | State::Applying
         )
+    }
+}
+
+/// The menu's one-line status. Also the control interface's `Summary`
+/// (`control.rs`), which carries it verbatim.
+pub fn status_line(state: &State, restart_pending: bool) -> String {
+    match state {
+        // Before the first check -- which is also where a daemon the
+        // apply restarted comes up -- there is nothing to say "up to
+        // date" about, but the restart still stands.
+        State::Idle if restart_pending => "Restart pending".to_string(),
+        State::Idle => "No check performed yet".to_string(),
+        State::Checking => "Checking for updates\u{2026}".to_string(),
+        State::UpToDate { .. } if restart_pending => {
+            "Up to date \u{00b7} restart pending".to_string()
+        }
+        State::UpToDate { checked_at } => format!("Up to date (checked {checked_at})"),
+        State::UpdatesAvailable(p) => p.status_line(),
+        State::Building(progress) => progress.line(),
+        State::Applying => "Applying updates\u{2026}".to_string(),
+        State::Error { .. } => "Error \u{2014} see tooltip".to_string(),
+        State::Blocked { .. } => "Apply blocked by local changes".to_string(),
     }
 }
 

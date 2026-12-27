@@ -347,7 +347,8 @@ iconPackage = pkgs.nixos-update-manager-icons.override {
 
 The module turns the options above into flags, but the daemon runs by hand too.
 Each flag's environment-variable equivalent is what a unit file of your own
-would set.
+would set. The `status`, `check` and `build` subcommands, which talk to a
+daemon that is already running, are on [Scripting](@/control.md).
 
 ```
 nixos-update-manager --flake PATH [--branch NAME] [--main-branch NAME] [--host NAME] [--user NAME]

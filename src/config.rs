@@ -4,12 +4,24 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 
+/// With no subcommand this is the daemon; `status`, `check` and `build` are
+/// clients of a running one, over its control interface (`client.rs`). The
+/// daemon's flags are accepted before a subcommand and ignored by it, so
+/// `--flake` -- required for the daemon -- is not required there.
 #[derive(Parser, Debug)]
-#[command(name = "nixos-update-manager", version, about)]
+#[command(
+    name = "nixos-update-manager",
+    version,
+    about,
+    subcommand_negates_reqs = true
+)]
 pub struct Args {
+    #[command(subcommand)]
+    pub request: Option<crate::client::Request>,
+
     /// Git checkout of the flake to update and merge back into
     #[arg(long, env = "NIXOS_UPDATE_FLAKE", required = true)]
-    flake: PathBuf,
+    flake: Option<PathBuf>,
 
     /// Flake attribute name of this machine (defaults to the hostname)
     #[arg(long, env = "NIXOS_UPDATE_HOST")]
@@ -285,7 +297,9 @@ impl Args {
 
         let home = std::env::var("HOME").context("HOME is not set")?;
 
-        let flake = self.flake;
+        // Required by clap whenever there is no subcommand, which is the
+        // only time the daemon resolves its arguments.
+        let flake = self.flake.context("--flake is required")?;
 
         let host = match self.host {
             Some(h) => h,
