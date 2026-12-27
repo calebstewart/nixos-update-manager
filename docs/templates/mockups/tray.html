@@ -1,0 +1,71 @@
+{#
+  The tray icon and its menu (src/tray.rs `menu()`): the status line, a
+  separator, Check for updates, at most one contextual block, a separator and
+  Quit. Labels are the code's, verbatim; the example update is the same one
+  every mock-up shows (12 packages, 38 paths, 2 local builds).
+
+  state: unbuilt | built | building | error | blocked
+#}
+{% component tray(state) -%}
+<figure class="mock mock-tray" role="img" aria-label="Mock-up: the tray menu
+  {%- if state == "built" %} with a built update, Apply submenu open
+  {%- elif state == "unbuilt" %} with an update found and not built
+  {%- elif state == "building" %} during a build
+  {%- elif state == "error" %} after a failed check
+  {%- elif state == "blocked" %} with an apply blocked by local changes
+  {%- endif %}">
+  <div class="desk">
+    <div class="panel">
+      <span class="panel-ws"><i class="on"></i><i></i><i></i></span>
+      <span class="panel-tray">
+        <span class="panel-other"></span>
+        <span class="panel-other"></span>
+        <span class="panel-ours">
+          {%- if state == "building" %}{{ <glyph name="building" percent={60} /> }}
+          {%- elif state == "error" %}{{ <glyph name="error" /> }}
+          {%- elif state == "blocked" %}{{ <glyph name="blocked" /> }}
+          {%- else %}{{ <glyph name="updates-available" /> }}
+          {%- endif %}</span>
+        <span class="panel-clock">14:07</span>
+      </span>
+    </div>
+    <div class="menus">
+      {%- if state == "built" %}
+      <div class="menu submenu">
+        <div class="mi">System + home now</div>
+        <div class="mi">Home only</div>
+        <div class="mi">Home now, system on next boot</div>
+        <div class="mi">System only</div>
+      </div>
+      {%- endif %}
+      <div class="menu">
+        <div class="mi dis">
+          {%- if state == "built" %}12 updated, 0 new, 0 removed
+          {%- elif state == "unbuilt" %}12 updated, 0 new, 0 removed · not built
+          {%- elif state == "building" %}Building 60% · 23/38 paths · 1/2 built
+          {%- elif state == "error" %}Error — see tooltip
+          {%- elif state == "blocked" %}Apply blocked by local changes
+          {%- endif %}</div>
+        <div class="sep"></div>
+        <div class="mi{% if state == "building" %} dis{% endif %}">{{ <glyph name="search" /> }}Check for updates</div>
+        {%- if state == "built" %}
+        <div class="mi">{{ <glyph name="review" /> }}Review changes…</div>
+        <div class="mi hot">{{ <glyph name="apply" /> }}Apply<span class="chev">›</span></div>
+        {%- elif state == "unbuilt" %}
+        <div class="mi">{{ <glyph name="review" /> }}Review changes…</div>
+        <div class="mi hot">{{ <glyph name="build" /> }}Build update</div>
+        {%- elif state == "building" %}
+        <div class="mi hot">{{ <glyph name="cancel" /> }}Cancel build</div>
+        {%- elif state == "error" %}
+        <div class="mi">{{ <glyph name="report" /> }}Open failure report</div>
+        <div class="mi hot">{{ <glyph name="troubleshoot" /> }}Troubleshoot with Claude</div>
+        {%- elif state == "blocked" %}
+        <div class="mi dis reason">The running system was not built from committed main, and /home/alice/nixos has uncommitted changes (hosts/laptop.nix). Applying would replace whatever is running with main plus the update. Commit or discard the changes first.</div>
+        {%- endif %}
+        <div class="sep"></div>
+        <div class="mi">{{ <glyph name="quit" /> }}Quit</div>
+      </div>
+    </div>
+  </div>
+</figure>
+{%- endcomponent tray %}

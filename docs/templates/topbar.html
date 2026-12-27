@@ -1,0 +1,40 @@
+{# The site header: the mark, the four pages, GitHub. Included from
+   base.html with `index` (the root section) already set.
+
+   `current_url` is a Zola global set on every template, which keeps the nav
+   out of the page/section distinction: the overview is a section and the rest
+   are pages, but both compare the same way.
+
+   Below the narrow breakpoint the inline nav is hidden and the same links sit
+   in a <details>, whose <summary> is the menu button. That is the whole
+   mobile nav: no script, and it still works with JavaScript off. #}
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="{{ index.permalink }}">
+      <img src="{{ get_url(path='icon.svg') }}" alt="" width="26" height="26" />
+      <span class="brand-name">{{ config.title }}</span>
+    </a>
+    <nav class="topnav" aria-label="Site">
+      <a href="{{ index.permalink }}" {% if current_url == index.permalink %}aria-current="page"{% endif %}>{{ index.title }}</a>
+      {% for p in index.pages %}
+        <a href="{{ p.permalink }}" {% if current_url == p.permalink %}aria-current="page"{% endif %}>{{ p.title }}</a>
+      {% endfor %}
+    </nav>
+    <a class="topbar-gh" href="{{ config.extra.repository }}">GitHub<span aria-hidden="true"> ↗</span></a>
+    <details class="mobile-nav">
+      <summary aria-label="Menu">
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path class="open" d="M4 7h16M4 12h16M4 17h16" /><path class="close" d="M6 6l12 12M18 6 6 18" /></svg>
+      </summary>
+      <nav aria-label="Site">
+        <a href="{{ index.permalink }}" {% if current_url == index.permalink %}aria-current="page"{% endif %}>{{ index.title }}</a>
+        {% for p in index.pages %}
+          <a href="{{ p.permalink }}" {% if current_url == p.permalink %}aria-current="page"{% endif %}>{{ p.title }}</a>
+        {% endfor %}
+        <div class="mobile-external">
+          <a href="{{ config.extra.repository }}">GitHub ↗</a>
+          <a href="{{ config.extra.author_site }}">calebstew.art ↗</a>
+        </div>
+      </nav>
+    </details>
+  </div>
+</header>

@@ -33,6 +33,11 @@
   # The tray menu's own glyphs. One neutral colour for all of them: these are
   # actions, so unlike the status icons they carry no meaning in their hue.
   menu ? "#cdd6f4",
+
+  # The application mark's tile (icons/app.svg): the desktop entry's icon, and
+  # the same mark the README and the docs site use. Not a state, so the
+  # daemon never looks it up.
+  app ? "#0f766e",
 }:
 let
   # The building icon is rendered once per this many percent. The daemon
@@ -122,6 +127,7 @@ let
 
   # Freedesktop contexts: the state badges are Status, the menu glyphs are
   # Actions. Keeping them apart is what lets "checking" and "search" coexist.
+  # The application mark is Applications, alone in `apps`.
   contexts = [
     {
       dir = "status";
@@ -130,6 +136,15 @@ let
     {
       dir = "actions";
       icons = actions;
+    }
+    {
+      dir = "apps";
+      icons = [
+        {
+          file = "app";
+          color = app;
+        }
+      ];
     }
   ];
 
@@ -193,11 +208,12 @@ runCommand "nixos-update-manager-icons"
           error
           blocked
           menu
+          app
           ;
       };
     };
     meta = {
-      description = "Status and menu icons for the NixOS update manager tray";
+      description = "Status and menu icons for the NixOS update manager tray, and its application mark";
       platforms = lib.platforms.linux;
     };
   }
@@ -219,7 +235,14 @@ runCommand "nixos-update-manager-icons"
       lib.concatMapStringsSep "\n" (size: ''
         [${toString size}x${toString size}/${ctx.dir}]
         Size=${toString size}
-        Context=${if ctx.dir == "status" then "Status" else "Actions"}
+        Context=${
+          {
+            status = "Status";
+            actions = "Actions";
+            apps = "Applications";
+          }
+          .${ctx.dir}
+        }
         Type=Fixed
       '') sizes
     ) contexts}

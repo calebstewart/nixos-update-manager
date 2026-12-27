@@ -1,16 +1,12 @@
-{# Included with `toc_entries` set by the caller: minijinja is the template
-   engine as of Zola 0.23 and it has no `{% import %}`, so a shared fragment is
-   an include with a variable rather than a macro.
+{# Included with `toc_entries` set by the caller: Zola 0.23 has no macros or
+   `{% import %}`, so a fragment that takes data is an include with a
+   variable. (Components are for markup called from the content; see
+   templates/mockups/.)
 
    One level deep on purpose -- deeper headings exist in these pages, but a
    sidebar that lists them is an outline, not a nav. #}
-{% if toc_entries %}
-  <div class="toc-wrap">
-    <span class="nav-label">On this page</span>
-    <ul class="toc">
-      {% for h in toc_entries %}
-        <li><a href="{{ h.permalink | safe }}">{{ h.title }}</a></li>
-      {% endfor %}
-    </ul>
-  </div>
-{% endif %}
+<ul class="toc">
+  {% for h in toc_entries %}
+    <li><a href="{{ h.permalink | safe }}">{{ h.title }}</a></li>
+  {% endfor %}
+</ul>

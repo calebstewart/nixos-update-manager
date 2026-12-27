@@ -247,7 +247,11 @@ The tile shows the state ("Up to date", "12 packages", "Building 42%") with
 one more line under it, and its list holds the same actions as the tray menu,
 with *Check for updates* last. Rows that cannot do anything at the moment are
 left out, and the tile has no *Quit*: the daemon is a session service.
-Notifications are the same as with the tray.
+Notifications are the same as with the tray, a little quieter: no banner while
+a check runs, and no progress notification during a build, because the tile
+shows both.
+
+{{ <tile state="unbuilt" /> }}
 
 If the tile is denied, or nothing provides Strata's tile service for 10
 seconds, the tray item appears in its place, so the daemon always has
@@ -263,6 +267,14 @@ When a check, build or apply fails, the menu and the error notification grow
 Markdown to `~/.cache/nixos-update-manager/troubleshoot.md` — `git status`, the
 branch revisions, the daemon's own journal for this boot, the error chain —
 and open it in a terminal. These four options are what they open it *with*:
+
+<div class="mock-pair">
+
+{{ <tray state="error" /> }}
+
+{{ <notification kind="failed" /> }}
+
+</div>
 
 ```nix
 terminal = pkgs.alacritty;
@@ -307,6 +319,8 @@ so the tray survives a broken Qt or GTK icon theme. Every status icon is the
 same silhouette — an arrow landing on a baseline — and the state is carried by
 the arrowhead, the baseline and the colour.
 
+{{ <status_icons /> }}
+
 Each state's colour is an option. Null keeps the icon package's default, so you
 can respell one without restating the palette:
 
@@ -326,6 +340,10 @@ icons = {
 
 The hues are chosen so the temperature says whose turn it is: cool while the
 daemon is working, warm when it is yours.
+
+The package also renders the application mark — the tile at the top of this
+page — which the module's hidden desktop entry uses as its icon. Its tile
+colour is the package's `app` argument, with no option of its own.
 
 Setting any of these re-renders the icons package, which is a `runCommand`
 around `resvg` — a recolour does not rebuild the Rust crate. That is also why

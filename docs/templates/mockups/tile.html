@@ -1,0 +1,56 @@
+{#
+  The Strata overlay tile (src/strata.rs), opened: the tile itself (label
+  "Updates", the value, the detail, the stroke-only glyph Strata draws in its
+  own colour) over its list of rows, titled "NixOS updates". Rows are
+  `rows()` and `Row::label()`, with Check last and no Quit; the meta column is
+  `item()`'s. Drawn after Strata's own site, in its Catppuccin Mocha.
+
+  state: unbuilt | built (a kernel update: HomeAndBoot first) | building
+#}
+{% component tile(state) -%}
+<figure class="mock mock-tile" role="img" aria-label="Mock-up: the Strata overlay tile
+  {%- if state == "built" %} with a built update and its apply rows
+  {%- elif state == "building" %} during a build
+  {%- else %} with an update found
+  {%- endif %}">
+  <div class="desk desk-center">
+    <div class="st-glass">
+      <div class="st-tile open">
+        <div class="st-top">
+          <span class="st-ti"><svg viewBox="0 0 24 24" aria-hidden="true">
+            {%- if state == "building" %}<path d="M12 3v6M6.5 9h11L12 15.5ZM4 18.5h9.6"/>
+            {%- else %}<path d="M12 3v6M6.5 9h11L12 15.5ZM4 18.5h16"/>
+            {%- endif %}</svg></span>
+          <span class="st-eb">Updates</span><span class="st-chev">▾</span>
+        </div>
+        <div>
+          {%- if state == "building" %}
+          <div class="st-v">Building 60%</div><div class="st-s">23/38 paths · 1/2 built</div>
+          {%- elif state == "built" %}
+          <div class="st-v">12 packages</div><div class="st-s">Built · needs a restart</div>
+          {%- else %}
+          <div class="st-v">12 packages</div><div class="st-s">38 paths (412.0 MiB) · 2 to build</div>
+          {%- endif %}
+        </div>
+      </div>
+      <div class="st-list">
+        <div class="st-lt">NixOS updates</div>
+        {%- if state == "building" %}
+        <div class="st-row hot">Cancel build</div>
+        {%- elif state == "built" %}
+        <div class="st-row">Review changes…</div>
+        <div class="st-row hot">Apply: home now, system on next boot<em>boot</em></div>
+        <div class="st-row">Apply: system + home now<em>switch</em></div>
+        <div class="st-row">Apply: home only</div>
+        <div class="st-row">Apply: system only</div>
+        <div class="st-row">Check for updates</div>
+        {%- else %}
+        <div class="st-row">Review changes…</div>
+        <div class="st-row hot">Build update</div>
+        <div class="st-row">Check for updates</div>
+        {%- endif %}
+      </div>
+    </div>
+  </div>
+</figure>
+{%- endcomponent tile %}

@@ -1,0 +1,56 @@
+{#
+  The mock-ups' art: icons/*.svg, path for path, in the icons package's
+  default colours (nix/icons.nix). When the sources change, change these.
+
+  Every component under templates/mockups/ is spliced into the markdown
+  *before* it is rendered, so a component must never emit a blank line (or a
+  line of only whitespace): markdown would end the HTML block there and turn
+  the rest into a code block. Hence `{%-` on every tag. nix/docs.nix's check
+  phase fails the build if that happens.
+#}
+{% component glyph(name, size=16, percent=0) -%}
+<svg class="glyph" viewBox="0 0 24 24" width="{{ size }}" height="{{ size }}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="color:
+  {%- if name == "idle" %}#9399b2
+  {%- elif name == "checking" %}#89b4fa
+  {%- elif name == "up-to-date" %}#a6e3a1
+  {%- elif name == "updates-available" %}#f9e2af
+  {%- elif name == "applying" %}#cba6f7
+  {%- elif name == "building" %}#94e2d5
+  {%- elif name == "error" %}#f38ba8
+  {%- elif name == "blocked" %}#fab387
+  {%- else %}#cdd6f4
+  {%- endif %}">
+  {%- if name == "idle" or name == "up-to-date" %}
+  <path d="M12 3v10"/><path d="m7 10 5 5 5-5"/><path d="M4 18.5h16"/>
+  {%- elif name == "checking" %}
+  <path d="M12 3v10"/><path d="m7 10 5 5 5-5"/><path d="M4 18.5h16" stroke-dasharray="4 2" stroke-linecap="butt"/>
+  {%- elif name == "updates-available" %}
+  <path d="M12 3v6"/><path d="M6.5 9h11L12 15.5Z" fill="currentColor" stroke="none"/><path d="M4 18.5h16"/>
+  {%- elif name == "applying" %}
+  <path d="M12 3v6"/><path d="M6.5 9h11L12 15.5Z" fill="currentColor" stroke="none"/><path d="M4 18.5h16" stroke-dasharray="4 2" stroke-linecap="butt"/>
+  {%- elif name == "building" %}
+  <path d="M12 3v6"/><path d="M6.5 9h11L12 15.5Z" fill="currentColor" stroke="none"/><path d="M4 18.5h16" stroke-opacity="0.3"/>
+  {%- if percent > 0 %}<path d="M4 18.5h{{ percent * 16 / 100 }}" stroke-linecap="butt"/>{% endif %}
+  {%- elif name == "error" %}
+  <path d="M7.5 4v7.5"/><path d="m3.75 8.25 3.75 3.75 3.75-3.75"/><path d="M1.5 15.5h12"/><path d="M19.5 6v6.5"/><circle cx="19.5" cy="15.6" r="1.3" fill="currentColor" stroke="none"/>
+  {%- elif name == "blocked" %}
+  <path d="M12 3v6"/><path d="M6.5 9h11L12 15.5Z" fill="currentColor" stroke="none"/><path d="M4 18.5h5"/><path d="M15 18.5h5"/>
+  {%- elif name == "search" %}
+  <circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.2 15.2 4.8 4.8"/>
+  {%- elif name == "apply" %}
+  <path d="M12 3v11"/><path d="m7 9.5 5 5 5-5"/><path d="M4 20h16"/>
+  {%- elif name == "review" %}
+  <path d="M5.5 5.5v5"/><path d="M3 8h5"/><path d="M11.5 8h9"/><path d="M3 16h5"/><path d="M11.5 16h9"/>
+  {%- elif name == "report" %}
+  <path d="M13 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9z"/><path d="M13 3v6h6"/><path d="M8.5 13.5h7"/><path d="M8.5 17h4.5"/>
+  {%- elif name == "troubleshoot" %}
+  <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94z"/>
+  {%- elif name == "quit" %}
+  <path d="M12 3v8"/><path d="M7.05 7.05a7 7 0 1 0 9.9 0"/>
+  {%- elif name == "build" %}
+  <path d="M12 3v11"/><path d="m7 9.5 5 5 5-5"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>
+  {%- elif name == "cancel" %}
+  <path d="M6.5 6.5l11 11"/><path d="M17.5 6.5l-11 11"/>
+  {%- endif %}
+</svg>
+{%- endcomponent glyph %}

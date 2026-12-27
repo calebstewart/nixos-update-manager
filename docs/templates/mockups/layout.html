@@ -1,0 +1,50 @@
+{#
+  Layout components the content calls: the status-icon strip, the three
+  stages, and the feature cards. Same no-blank-line rule as glyph.html.
+#}
+{# The eight status icons in the icons package's default palette, on a
+   dark and a light panel, at tray size and larger. #}
+{% component status_icons() -%}
+<figure class="mock mock-icons">
+  <div class="icons-strip">
+    {%- for s in [["idle", "Idle"], ["checking", "Checking"], ["up-to-date", "Up to date"], ["updates-available", "Update available"], ["building", "Building"], ["applying", "Applying"], ["blocked", "Blocked"], ["error", "Error"]] %}
+    <div class="icon-cell">
+      <span class="icon-big">{{ <glyph name={s[0]} size={40} percent={60} /> }}</span>
+      <span class="icon-small">{{ <glyph name={s[0]} size={16} percent={60} /> }}</span>
+      <span class="icon-name">{{ s[1] }}</span>
+    </div>
+    {%- endfor %}
+  </div>
+  <figcaption>The eight states in the default palette, at 40 px and at the tray's 16 px. Building is shown at 60 %.</figcaption>
+</figure>
+{%- endcomponent status_icons %}
+{# The overview's three stages, side by side, each with its mock-up. #}
+{% component stages() -%}
+<div class="stages">
+  <div class="stage">
+    <h3><span class="stage-n">1</span>Check</h3>
+    <p>Evaluation only. Seconds, and nothing is built: what would change, and what building it would cost.</p>
+    <div class="stage-art">{{ <notification kind="available" /> }}</div>
+  </div>
+  <div class="stage">
+    <h3><span class="stage-n">2</span>Build</h3>
+    <p>When you say so, or on its own with <code>autoBuild</code>. Exact progress, in the tray icon and the notification.</p>
+    <div class="stage-art">{{ <notification kind="building" /> }}</div>
+  </div>
+  <div class="stage warm">
+    <h3><span class="stage-n">3</span>Review and apply</h3>
+    <p>The closure diff against what runs, then one of four ways to switch. Your turn, always.</p>
+    <div class="stage-art">{{ <notification kind="ready" /> }}</div>
+  </div>
+</div>
+{%- endcomponent stages %}
+{# A feature card; the body is markdown, so links can be `@/` links. With
+   `art`, the card spans the grid and carries that mock-up beside the text. #}
+{% component feature(title, art="") -%}
+<div class="feature{% if art %} wide{% endif %}"><div class="feature-text"><h3>{{ title }}</h3>{{ body | markdown | safe }}</div>
+  {%- if art == "dialog-unbuilt" %}<div class="feature-art">{{ <dialog stage="unbuilt" /> }}</div>
+  {%- elif art == "tray-building" %}<div class="feature-art">{{ <tray state="building" /> }}</div>
+  {%- elif art == "tray-blocked" %}<div class="feature-art">{{ <tray state="blocked" /> }}</div>
+  {%- elif art == "tray-error" %}<div class="feature-art">{{ <tray state="error" /> }}{{ <notification kind="failed" /> }}</div>
+  {%- endif %}</div>
+{%- endcomponent feature %}

@@ -30,15 +30,7 @@ nixos-update-manager build [--wait]
 | `build` | Downloads and builds the pending update, as *Build update* does. Returns once queued. |
 | `build --wait` | The same, then follows the build's progress until it ends. |
 
-```
-$ nixos-update-manager check --wait
-Checking for updates…
-Updates available: 12 updated, 0 new, 0 removed · not built
-$ echo $?
-10
-$ nixos-update-manager status --json
-{"state":"updates-available","summary":"12 updated, 0 new, 0 removed · not built","built":false,"progress":null,"restart_pending":false,"has_error":false}
-```
+{{ <terminal session="scripting" /> }}
 
 The JSON carries the interface's properties below, in snake_case: `state`,
 `summary`, `built`, `progress` (`null` when not building), `restart_pending`

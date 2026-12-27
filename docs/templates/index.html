@@ -1,17 +1,33 @@
 {% extends "base.html" %}
 
-{% block toc %}
-  {% set toc_entries = section.toc %}
-  {% include "toc.html" %}
-{% endblock %}
+{% block body_class %}home{% endblock %}
 
-{% block content %}
-  <header class="page-head">
-    {# The section is titled "Overview" so the nav reads well; the landing
-       page's own heading is the project. #}
-    <h1>{{ config.title }}</h1>
-    <p class="tagline">{{ config.extra.tagline }}</p>
-  </header>
+{% block body %}
+  {# The overview has no sidebar: the hero takes the full width, and the prose
+     under it is one centred column with mock-ups set wider than the text.
+     The section is titled "Overview" so the nav reads well; the landing
+     page's own heading is the project. #}
+  <section class="hero">
+    <div class="hero-inner">
+      <div class="hero-text">
+        <p class="eyebrow">NixOS · Home-Manager · flakes</p>
+        <h1>Flake updates, <em>on your say-so.</em></h1>
+        <p class="tagline">{{ config.extra.tagline }}</p>
+        <p class="hero-actions">
+          <a class="button primary" href="{{ get_url(path='@/installation.md') }}">Install</a>
+          <a class="button" href="{{ get_url(path='@/configuration.md') }}">Configuration</a>
+          <a class="button ghost" href="{{ config.extra.repository }}">GitHub ↗</a>
+        </p>
+        <pre class="hero-snippet"><code><span class="k">inputs</span>.nixos-update-manager.url =
+  <span class="s">"github:calebstewart/nixos-update-manager"</span>;</code></pre>
+      </div>
+      <div class="hero-art">
+        {{ <tray state="built" /> }}
+      </div>
+    </div>
+  </section>
 
-  <div class="prose">{{ section.content | safe }}</div>
+  <main id="content" class="home-main">
+    <div class="prose">{{ section.content | safe }}</div>
+  </main>
 {% endblock %}

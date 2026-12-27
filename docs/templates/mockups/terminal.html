@@ -1,0 +1,43 @@
+{#
+  A terminal running the client subcommands (src/client.rs). Every line is
+  what the client prints: `human()` per change while waiting, the JSON
+  spelling of `status --json`, and the documented exit codes. A real
+  `build --wait` prints a line per whole percent; the transcript elides them.
+
+  session: scripting | login
+#}
+{% component terminal(session) -%}
+<figure class="mock mock-term" role="img" aria-label="Mock-up: a terminal running
+  {%- if session == "login" %} nixos-update-manager status after login
+  {%- else %} nixos-update-manager check, build and status
+  {%- endif %}">
+  <div class="term">
+    <div class="term-bar"><i></i><i></i><i></i><span>~</span></div>
+    {%- if session == "login" -%}
+<pre><span class="p">$</span> systemctl --user is-active nixos-update-manager
+active
+<span class="p">$</span> <span class="c">nixos-update-manager</span> status
+No check performed yet
+<span class="p">$</span> echo $?
+<span class="ok">0</span></pre>
+    {%- else -%}
+<pre><span class="p">$</span> <span class="c">nixos-update-manager</span> check --wait
+Checking for updates…
+Updates available: 12 updated, 0 new, 0 removed · not built
+<span class="p">$</span> echo $?
+<span class="y">10</span>
+<span class="p">$</span> <span class="c">nixos-update-manager</span> build --wait
+Building 0% · 0/38 paths · 0/2 built
+Building 5% · 2/38 paths · 0/2 built
+<span class="m">…</span>
+Building 95% · 38/38 paths · 0/2 built
+Building 98% · 38/38 paths · 1/2 built
+Updates available: 12 updated, 0 new, 0 removed
+<span class="p">$</span> echo $?
+<span class="ok">0</span>
+<span class="p">$</span> <span class="c">nixos-update-manager</span> status --json
+{"state":"updates-available","summary":"12 updated, 0 new, 0 removed","built":true,"progress":null,"restart_pending":false,"has_error":false}</pre>
+    {%- endif %}
+  </div>
+</figure>
+{%- endcomponent terminal %}
