@@ -135,6 +135,15 @@ been given: the action must be `switch` or `boot`, and the rest a NixOS system
 directly in `/nix/store`, written with only the characters a unit name holds
 unescaped. The helper it runs checks the same again.
 
+Don't turn on `system.autoUpgrade` as well. Both switch the system, and
+autoUpgrade can run `nixos-rebuild switch` unattended against a flake other
+than the daemon's checkout. The running system then drifts from the update the
+daemon checked and built, and can pick up a kernel change the daemon never
+reported as needing a restart. With both enabled, the module prints a warning
+at evaluation time. It is not an error, so a host can still deliberately let
+autoUpgrade apply a remote's commits while the daemon only reports. A
+Home-Manager-only setup with no NixOS module gets no such warning.
+
 ## Check that it came up
 
 Rebuild your home generation, then:
