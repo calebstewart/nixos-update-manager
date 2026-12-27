@@ -20,7 +20,7 @@ pub struct Args {
     user: Option<String>,
 
     /// Branch the update check builds on
-    #[arg(long, default_value = "nixos-update")]
+    #[arg(long, env = "NIXOS_UPDATE_BRANCH", default_value = "nixos-update")]
     branch: String,
 
     /// The checkout's own branch: what a check builds from and what a
@@ -29,7 +29,7 @@ pub struct Args {
     main_branch: String,
 
     /// Directory for the worktree, build out-links and persisted state
-    #[arg(long)]
+    #[arg(long, env = "NIXOS_UPDATE_CACHE_DIR")]
     cache_dir: Option<PathBuf>,
 
     /// Icon-theme root holding the rendered status icons. Set by the wrapper;
@@ -46,7 +46,15 @@ pub struct Args {
     /// replaces the default, so a terminal taking the command positionally is
     /// spelled `--terminal-arg ""`. Values here are almost always flags, hence
     /// allow_hyphen_values -- without it clap reads `-e` as an option of ours.
-    #[arg(long, default_value = "-e", allow_hyphen_values = true)]
+    /// The environment variable is comma-separated, like the quiet inputs; the
+    /// flag splits on commas too, so an argument cannot contain one.
+    #[arg(
+        long,
+        env = "NIXOS_UPDATE_TERMINAL_ARG",
+        default_value = "-e",
+        allow_hyphen_values = true,
+        value_delimiter = ','
+    )]
     terminal_arg: Vec<String>,
 
     /// Editor the failure report opens in (defaults to $EDITOR, then nvim)
@@ -385,6 +393,7 @@ mod tests {
 
     #[test]
     fn quiet_inputs_are_repeatable_and_comma_separated() {
+        let _guard = crate::test_support::env_lock();
         let args = Args::parse_from([
             "nixos-update-manager",
             "--flake",
@@ -411,6 +420,7 @@ mod tests {
     /// disappearing. Nothing else checks that the default and the parser agree.
     #[test]
     fn terminal_args_may_start_with_a_hyphen() {
+        let _guard = crate::test_support::env_lock();
         let args = Args::parse_from([
             "nixos-update-manager",
             "--flake",
@@ -428,6 +438,7 @@ mod tests {
     /// has to reach the field.
     #[test]
     fn main_branch_defaults_to_main() {
+        let _guard = crate::test_support::env_lock();
         let args = Args::parse_from(["nixos-update-manager", "--flake", "/x"]);
         assert_eq!(args.main_branch, "main");
         let args = Args::parse_from([
@@ -445,6 +456,7 @@ mod tests {
     /// destroys work, so it is refused before anything touches git.
     #[test]
     fn the_main_branch_and_the_update_branch_must_differ() {
+        let _guard = crate::test_support::env_lock();
         let args = Args::parse_from([
             "nixos-update-manager",
             "--flake",
@@ -467,6 +479,7 @@ mod tests {
     /// branch of that name and report success with the lock unmerged.
     #[test]
     fn a_main_branch_that_is_not_a_branch_name_is_refused() {
+        let _guard = crate::test_support::env_lock();
         for bad in ["HEAD", "refs/heads/trunk", "-x", "a..b", "@{-1}", "x y"] {
             let args = Args::parse_from([
                 "nixos-update-manager",
@@ -488,10 +501,50 @@ mod tests {
         }
     }
 
+    /// Every flag has an environment equivalent (CLAUDE.md's first
+    /// convention). The three that lacked one are set here the way the unit
+    /// would set them, and the flag still wins over the variable.
+    #[test]
+    fn branch_cache_dir_and_terminal_arg_read_the_environment() {
+        let _guard = crate::test_support::env_lock();
+        std::env::set_var("NIXOS_UPDATE_BRANCH", "bump");
+        std::env::set_var("NIXOS_UPDATE_CACHE_DIR", "/tmp/cache-from-env");
+        std::env::set_var("NIXOS_UPDATE_TERMINAL_ARG", "--title=x,-e");
+        let from_env = Args::parse_from(["nixos-update-manager", "--flake", "/x"]);
+        let flagged = Args::parse_from([
+            "nixos-update-manager",
+            "--flake",
+            "/x",
+            "--branch",
+            "other",
+            "--cache-dir",
+            "/tmp/cache-from-flag",
+            "--terminal-arg",
+            "-x",
+        ]);
+        std::env::remove_var("NIXOS_UPDATE_BRANCH");
+        std::env::remove_var("NIXOS_UPDATE_CACHE_DIR");
+        std::env::remove_var("NIXOS_UPDATE_TERMINAL_ARG");
+
+        assert_eq!(from_env.branch, "bump");
+        assert_eq!(
+            from_env.cache_dir,
+            Some(PathBuf::from("/tmp/cache-from-env"))
+        );
+        assert_eq!(from_env.terminal_arg, ["--title=x", "-e"]);
+        assert_eq!(flagged.branch, "other");
+        assert_eq!(
+            flagged.cache_dir,
+            Some(PathBuf::from("/tmp/cache-from-flag"))
+        );
+        assert_eq!(flagged.terminal_arg, ["-x"]);
+    }
+
     /// `resolve()` is the only thing between the flag and the worker's
     /// `Config`; every worker test builds that by hand.
     #[test]
     fn resolve_carries_the_main_branch_into_the_config() {
+        let _guard = crate::test_support::env_lock();
         let args = Args::parse_from([
             "nixos-update-manager",
             "--flake",
@@ -505,7 +558,6 @@ mod tests {
             "--main-branch",
             "trunk",
         ]);
-        let _guard = crate::test_support::env_lock();
         if std::env::var_os("HOME").is_none() {
             std::env::set_var("HOME", "/tmp");
         }
@@ -516,6 +568,7 @@ mod tests {
     /// to start without one rather than guess at a path.
     #[test]
     fn flake_is_required() {
+        let _guard = crate::test_support::env_lock();
         assert!(Args::try_parse_from(["nixos-update-manager"]).is_err());
     }
 }
