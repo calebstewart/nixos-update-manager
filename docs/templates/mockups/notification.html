@@ -1,0 +1,55 @@
+{#
+  One notification as a generic server draws it: app name, the state's icon,
+  summary, body and action buttons. Summaries, bodies and button labels are
+  src/notify.rs's (`offer`, `progress`, `failure`); the numbers are the shared
+  example update.
+
+  kind: available | ready | restart | building | failed
+#}
+{% component notification(kind) -%}
+<figure class="mock mock-notif" role="img" aria-label="Mock-up: the
+  {%- if kind == "available" %} Updates available notification, with a Build button
+  {%- elif kind == "ready" %} Update ready to apply notification, with an Apply now button
+  {%- elif kind == "restart" %} Update ready to apply notification for a kernel change
+  {%- elif kind == "building" %} build progress notification
+  {%- elif kind == "failed" %} Update check failed notification, with the report buttons
+  {%- endif %}">
+  <div class="notif">
+    <div class="notif-head">
+      {%- if kind == "building" %}{{ <glyph name="building" size={32} percent={60} /> }}
+      {%- elif kind == "failed" %}{{ <glyph name="error" size={32} /> }}
+      {%- else %}{{ <glyph name="updates-available" size={32} /> }}
+      {%- endif %}
+      <div class="notif-text">
+        <div class="notif-app">NixOS Updates<span>now</span></div>
+        {%- if kind == "available" %}
+        <div class="notif-title">Updates available</div>
+        <div class="notif-body">12 updated, 0 new, 0 removed<br>38 paths to fetch (412.0 MiB), 2 derivations to build locally</div>
+        {%- elif kind == "ready" %}
+        <div class="notif-title">Update ready to apply</div>
+        <div class="notif-body">12 updated, 0 new, 0 removed<br>System: 9↑ 0+ 0− · Home: 3↑ 0+ 0−</div>
+        {%- elif kind == "restart" %}
+        <div class="notif-title">Update ready to apply</div>
+        <div class="notif-body">12 updated, 0 new, 0 removed<br>System: 9↑ 0+ 0− · Home: 3↑ 0+ 0−<br>Changes the kernel: finishes after a restart.</div>
+        {%- elif kind == "building" %}
+        <div class="notif-title">Building update</div>
+        <div class="notif-body">Building 60% · 23/38 paths · 1/2 built<br>247.2 MiB of 412.0 MiB downloaded</div>
+        <div class="notif-bar"><i style="width:60%"></i></div>
+        {%- elif kind == "failed" %}
+        <div class="notif-title">Update check failed</div>
+        <div class="notif-body">error: unable to download 'https://github.com/…/archive/…tar.gz': HTTP error 404</div>
+        {%- endif %}
+      </div>
+    </div>
+    {%- if kind == "available" %}
+    <div class="notif-actions"><span>Build</span></div>
+    {%- elif kind == "ready" %}
+    <div class="notif-actions"><span>Apply now</span></div>
+    {%- elif kind == "restart" %}
+    <div class="notif-actions"><span>Apply: system on next boot</span></div>
+    {%- elif kind == "failed" %}
+    <div class="notif-actions"><span>Open report</span><span>Troubleshoot</span></div>
+    {%- endif %}
+  </div>
+</figure>
+{%- endcomponent notification %}

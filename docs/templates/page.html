@@ -1,20 +1,56 @@
 {% extends "base.html" %}
 
 {% block title %}{{ page.title }} — {{ config.title }}{% endblock %}
+{% block og_title %}{{ page.title }} — {{ config.title }}{% endblock %}
 {% block description %}
   {%- if page.description -%}{{ page.description }}{%- else -%}{{ config.description }}{%- endif -%}
 {% endblock %}
 
-{% block toc %}
-  {% set toc_entries = page.toc %}
-  {% include "toc.html" %}
-{% endblock %}
+{# Three columns: the page nav, the prose, and "On this page". The TOC column
+   goes first below the wide breakpoint (it becomes a <details> above the
+   prose instead) and the page nav below the narrow one, where the top bar's
+   menu carries the same links. #}
+{% block body %}
+  <div class="docs">
+    <nav class="sidenav" aria-label="Documentation">
+      <span class="nav-label">Documentation</span>
+      <ul>
+        <li><a href="{{ index.permalink }}">{{ index.title }}</a></li>
+        {% for p in index.pages %}
+          <li>
+            <a href="{{ p.permalink }}" {% if current_url == p.permalink %}aria-current="page"{% endif %}>{{ p.title }}</a>
+          </li>
+        {% endfor %}
+      </ul>
+      <ul class="sidenav-external">
+        <li><a href="{{ config.extra.repository }}">Source &amp; issues ↗</a></li>
+        <li><a href="{{ config.extra.repository }}/issues">Report a problem ↗</a></li>
+      </ul>
+    </nav>
 
-{% block content %}
-  <header class="page-head">
-    <h1>{{ page.title }}</h1>
-    {% if page.description %}<p class="tagline">{{ page.description }}</p>{% endif %}
-  </header>
+    <main id="content">
+      <header class="page-head">
+        <h1>{{ page.title }}</h1>
+        {% if page.description %}<p class="tagline">{{ page.description }}</p>{% endif %}
+      </header>
 
-  <div class="prose">{{ page.content | safe }}</div>
+      {% if page.toc %}
+        <details class="toc-inline">
+          <summary>On this page</summary>
+          {% set toc_entries = page.toc %}
+          {% include "toc.html" %}
+        </details>
+      {% endif %}
+
+      <div class="prose">{{ page.content | safe }}</div>
+    </main>
+
+    <aside class="toc-side" aria-label="On this page">
+      {% if page.toc %}
+        <span class="nav-label">On this page</span>
+        {% set toc_entries = page.toc %}
+        {% include "toc.html" %}
+      {% endif %}
+    </aside>
+  </div>
 {% endblock %}

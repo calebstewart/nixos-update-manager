@@ -8,7 +8,27 @@
       name="description"
       content="{% block description %}{{ config.description }}{% endblock %}"
     />
-    <link rel="icon" href="{{ get_url(path='favicon.svg') }}" type="image/svg+xml" />
+    <meta name="color-scheme" content="light dark" />
+
+    {# The mark is icons/app.svg, copied in by nix/docs.nix along with its
+       PNGs. Its tile supplies its own contrast, so one favicon serves both
+       schemes. #}
+    <link rel="icon" href="{{ get_url(path='icon.svg') }}" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="{{ get_url(path='apple-touch-icon.png') }}" />
+
+    {# Link previews. social.png is rendered from docs/assets/social.svg and
+       is also the repository's social preview. Every URL is absolute, as
+       og:image requires, and goes through get_url for the sub-path. #}
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="{{ config.title }}" />
+    <meta property="og:title" content="{% block og_title %}{{ config.title }}{% endblock %}" />
+    <meta property="og:description" content="{{ config.description }}" />
+    <meta property="og:url" content="{{ current_url }}" />
+    <meta property="og:image" content="{{ get_url(path='social.png') }}" />
+    <meta property="og:image:width" content="1280" />
+    <meta property="og:image:height" content="640" />
+    <meta property="og:image:alt" content="nixos-update-manager: checks, builds and applies NixOS + Home-Manager flake updates" />
+    <meta name="twitter:card" content="summary_large_image" />
 
     {# Zola names the generated syntax stylesheets after its highlighter, and
        puts BOTH the light and the dark class on every span. So both files are
@@ -23,54 +43,19 @@
     />
     <link rel="stylesheet" href="{{ get_url(path='style.css') }}" />
   </head>
-  <body>
+  <body class="{% block body_class %}{% endblock %}">
     <a class="skip-link" href="#content">Skip to content</a>
-
     {% set index = get_section(path="_index.md") %}
-    <div class="layout">
-      {# `current_url` is a Zola global set on every template, which is what
-         keeps this nav out of the page/section distinction: the overview is a
-         section and the rest are pages, but both compare the same way. #}
-      <nav class="sidebar" aria-label="Documentation">
-        <a class="brand" href="{{ index.permalink }}">
-          <span class="brand-name">{{ config.title }}</span>
-          <span class="brand-sub">documentation</span>
-        </a>
-
-        <ul class="nav">
-          <li>
-            <a
-              href="{{ index.permalink }}"
-              {% if current_url == index.permalink %}class="current" aria-current="page"{% endif %}
-            >{{ index.title }}</a>
-          </li>
-          {% for p in index.pages %}
-            <li>
-              <a
-                href="{{ p.permalink }}"
-                {% if current_url == p.permalink %}class="current" aria-current="page"{% endif %}
-              >{{ p.title }}</a>
-            </li>
-          {% endfor %}
-        </ul>
-
-        {% block toc %}{% endblock %}
-
-        <ul class="nav-external">
-          <li><a href="{{ config.extra.repository }}">Source &amp; issues</a></li>
-          <li><a href="{{ config.extra.author_site }}">calebstew.art</a></li>
-        </ul>
-      </nav>
-
-      <main id="content">
-        {% block content %}{% endblock %}
-
-        <footer>
-          <p>
-            MIT licensed. <a href="{{ config.extra.repository }}">Source on GitHub</a>.
-          </p>
-        </footer>
-      </main>
-    </div>
+    {% include "topbar.html" %}
+    {% block body %}{% endblock %}
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <img src="{{ get_url(path='icon.svg') }}" alt="" width="20" height="20" />
+        <p>
+          MIT licensed. <a href="{{ config.extra.repository }}">Source on GitHub</a>
+          · <a href="{{ config.extra.author_site }}">calebstew.art</a>
+        </p>
+      </div>
+    </footer>
   </body>
 </html>

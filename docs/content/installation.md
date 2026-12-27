@@ -145,7 +145,10 @@ systemctl --user status nixos-update-manager
 
 A tray icon appears once the daemon has a StatusNotifierItem host to register
 with. Before the first check it shows the *idle* mark; "Check for updates" in
-its menu runs one.
+its menu runs one. The same daemon answers in a terminal, which is the quickest
+check that it is running in your session:
+
+{{ <terminal session="login" /> }}
 
 If the icon is missing, the daemon's log is the place to look:
 

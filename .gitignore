@@ -5,3 +5,8 @@
 
 # `zola serve`/`zola build` output; the real site comes out of `nix build .#docs`.
 docs/public/
+
+# Copied or rendered into the site by nix/docs.nix; a local `zola serve`
+# needs them copied by hand (see CLAUDE.md, Documentation site).
+/docs/static/icon.svg
+/docs/static/*.png

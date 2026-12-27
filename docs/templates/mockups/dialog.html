@@ -1,0 +1,63 @@
+{#
+  nixos-update-review (src/bin/review.rs), drawn as libadwaita's dark style:
+  a header bar with the summary as its subtitle, an AdwBanner, expander rows
+  per section with their tallies, and the footer's action.
+
+  stage: unbuilt -- "Available update": the plan banner, the installed
+           packages that change (expanded), and Build.
+         built   -- "Pending changes" for an update that changes the kernel:
+           the restart banner, the closure diff (collapsed in the app; the
+           System section is drawn opened), and the Apply split button with
+           its default, `HomeAndBoot`.
+#}
+{% component dialog(stage) -%}
+<figure class="mock mock-dialog" role="img" aria-label="Mock-up: the review window
+  {%- if stage == "built" %} after the build, with the apply modes
+  {%- else %} before the build, with the plan and a Build button
+  {%- endif %}">
+  <div class="desk desk-center">
+    <div class="adw">
+      <div class="adw-header">
+        <div class="adw-title">
+          <b>{% if stage == "built" %}Pending changes{% else %}Available update{% endif %}</b>
+          <span>12 updated, 0 new, 0 removed</span>
+        </div>
+        <span class="adw-close">✕</span>
+      </div>
+      {%- if stage == "built" %}
+      <div class="adw-banner">This update changes the kernel. It finishes after a restart.</div>
+      {%- else %}
+      <div class="adw-banner">38 paths to fetch (412.0 MiB), 2 derivations to build locally</div>
+      {%- endif %}
+      <div class="adw-body">
+        <div class="adw-list">
+          <div class="adw-expander open"><b>Flake inputs</b><span class="tally up">2 moved, 14 transitive</span><span class="exp">⌃</span></div>
+          <div class="adw-row"><span class="badge up">bumped</span><span class="adw-rt"><b>nixpkgs</b><small>a1c2e9f (2026-12-20)  →  7d40b12 (2026-12-26)</small></span></div>
+          <div class="adw-row"><span class="badge up">bumped</span><span class="adw-rt"><b>home-manager</b><small>3be01aa (2026-12-18)  →  c94f2d0 (2026-12-25)</small></span></div>
+        </div>
+        <div class="adw-list">
+          <div class="adw-expander open"><b>{% if stage == "built" %}System{% else %}System packages{% endif %}</b><span class="tally"><i class="up">9↑</i><i>0+</i><i>0−</i></span><span class="exp">⌃</span></div>
+          <div class="adw-row"><span class="badge up">upgrade</span><span class="adw-rt"><b>firefox</b><small>133.0  →  134.0.1</small></span>{% if stage == "built" %}<span class="size">+1.2 MiB</span>{% endif %}</div>
+          <div class="adw-row"><span class="badge up">upgrade</span><span class="adw-rt"><b>linux</b><small>6.12.4  →  6.12.6</small></span>{% if stage == "built" %}<span class="size">+84.0 KiB</span>{% endif %}</div>
+          {%- if stage == "built" %}
+          <div class="adw-row"><span class="badge rebuilt">rebuilt</span><span class="adw-rt"><b>glibc</b><small>same version, rebuilt</small></span><span class="size">+12.3 KiB</span></div>
+          {%- else %}
+          <div class="adw-row"><span class="badge up">upgrade</span><span class="adw-rt"><b>git</b><small>2.47.1  →  2.47.2</small></span></div>
+          {%- endif %}
+        </div>
+        <div class="adw-list">
+          <div class="adw-expander"><b>{% if stage == "built" %}Home{% else %}Home packages{% endif %}</b><span class="tally"><i class="up">3↑</i><i>0+</i><i>0−</i></span><span class="exp">⌄</span></div>
+        </div>
+      </div>
+      <div class="adw-footer">
+        <span class="adw-btn">Cancel</span>
+        {%- if stage == "built" %}
+        <span class="adw-split"><span>Apply: All (System next boot)</span><span>⌄</span></span>
+        {%- else %}
+        <span class="adw-btn suggested">Build</span>
+        {%- endif %}
+      </div>
+    </div>
+  </div>
+</figure>
+{%- endcomponent dialog %}

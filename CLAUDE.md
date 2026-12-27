@@ -44,12 +44,15 @@ nix/package.nix      # buildRustPackage; wraps each binary separately
 nix/icons.nix        # runCommand + resvg; colours are arguments
 nix/hm-module.nix    # services.nixos-update-manager (Home-Manager)
 nix/nixos-module.nix # nixosModules.default: nixos-update-apply@.service and its polkit rule
-nix/docs.nix         # zola build of docs/, a plain callPackage derivation
+nix/docs.nix         # zola build of docs/ + resvg of the mark and social card
 docs/                # the documentation site (Zola), deployed to GitHub Pages
 ├── config.toml      # base_url is a *sub-path* of calebstew.art
 ├── content/         # _index.md (overview), installation.md, configuration.md, control.md (scripting)
-├── templates/       # base + page + index + toc, minijinja
-└── static/style.css # same palette as calebstew.art
+├── assets/social.svg # the 1280x640 social card (og:image, GitHub social preview)
+├── templates/       # base, topbar, index (hero), page (3 columns), toc
+│   └── mockups/     # components: tray, notification, dialog, tile, terminal, glyph
+└── static/style.css # teal/amber palette, light + dark; the mock-ups' own colours
+icons/app.svg        # the application mark: site logo, favicon, README, desktop entry
 .github/workflows/pages.yml   # nix build .#docs -> upload-pages-artifact -> deploy-pages
 ```
 
@@ -606,8 +609,8 @@ Things that are the way they are on purpose:
 
 ## Icons
 
-The daemon borrows no freedesktop icon names at all. It ships sixteen source
-SVGs of its own: eight status badges (idle, checking, up-to-date,
+The daemon borrows no freedesktop icon names at all. Besides the application
+mark (below), it ships sixteen source SVGs of its own: eight status badges (idle, checking, up-to-date,
 updates-available, applying, building, error, blocked) and eight menu glyphs
 (search, apply, review, report, troubleshoot, quit, build, cancel), with
 `building` rendered as 21 frames (`building-000` … `building-100`, one per
@@ -678,12 +681,25 @@ on `package` only changes the binary's standalone default.
 
 The home module also installs a **hidden desktop entry**,
 `applications/art.calebstew.NixOSUpdateManager.desktop` (`Name=NixOS Updates`,
-`NoDisplay=true`, `Exec=` the daemon, `Icon=` the absolute path of the 64px idle
-PNG, no `[Desktop Action]` groups), which is what the `desktop-entry` hint on
+`NoDisplay=true`, `Exec=` the daemon, `Icon=` the absolute path of the 64px
+application mark, `apps/nixos-update-app.png`, no `[Desktop Action]` groups), which is what the `desktop-entry` hint on
 every notification names, so a notification server can group them and offer
 per-app rules. It is generated in the module, not the package: the icon path is
 the icons package's, and putting that store path in the package would make a
 palette change recompile the crate. Users of the bare package get no entry.
+
+**The application mark, `icons/app.svg`, is not a state icon.** It is the
+project's identity: the idle glyph (arrow on a baseline, shortened and
+stroked at 2.4 so it holds at 16px) in white on a rounded tile. The tile is
+part of the mark and supplies its own contrast, which is why one file works on
+light and dark backgrounds with no media query (GitHub's README, a favicon, a
+desktop entry). The tile is `currentColor`, with `color="#0f766e"` on the root
+for everything that renders the file as is; `nix/icons.nix` recolours it from
+its `app` argument (no module option) into the `apps` context. The daemon
+never looks it up, and notifications keep the per-state badge, which says
+something. The README points at the file and `nix/docs.nix` copies it in;
+the one copy kept by hand is inlined in `docs/assets/social.svg` (resvg
+resolves no external images there), so keep the two in step.
 
 ## Documentation site
 
@@ -705,10 +721,33 @@ Things that are the way they are on purpose:
   link goes through `get_url` or a `@/`-prefixed markdown link, both rewritten
   against it. A hand-written `/foo/` would resolve against the domain root and
   land on the landing page's 404.
-- **Zola 0.23 is minijinja, not Tera**, so there is no `{% import %}` and no
-  macros: `templates/toc.html` is an `{% include %}` with the caller setting
+- **Zola 0.23 is Tera 2: no `{% import %}`, no macros, and no shortcodes.**
+  `templates/toc.html` is an `{% include %}` with the caller setting
   `toc_entries`. `current_url` is what the nav compares against, which keeps it
-  out of the page/section distinction.
+  out of the page/section distinction. Shortcodes became *components*:
+  `{% component tray(state) %}…{% endcomponent tray %}` in any template file
+  (they live in `templates/mockups/`), called as `{{ <tray state="built" /> }}`
+  from markdown or a template, `{% <feature title="…"> %}…{% </feature> %}`
+  with a body. Non-string arguments are braced (`size={32}`, `name={s[0]}`);
+  defaults in the definition are not. A body arrives unrendered, hence
+  `body | markdown | safe`, which also resolves `@/` links.
+- **A component must never emit a blank line.** Its output is spliced into the
+  markdown before the markdown is rendered, so a blank (or whitespace-only)
+  line ends the HTML block and the rest is indented code -- escaped tags in a
+  `<pre>`. Every tag in `templates/mockups/` is `{%-`-trimmed for that reason,
+  and the check phase of `nix/docs.nix` fails the build on the symptom.
+- **The mock-ups quote the code.** Every label, status line, notification
+  body and CLI line in `templates/mockups/` is copied from `tray.rs`,
+  `state.rs`, `lib.rs`, `notify.rs`, `review.rs`, `strata.rs` and `client.rs`,
+  around one example update (12 packages, 38 paths of 412.0 MiB, 2 local
+  builds; 60 % is 23 paths and 1 build) so the numbers agree across
+  surfaces. Renaming a string in the code means updating its mock-up. They are
+  drawn in their own colours in both schemes -- a dark desktop in the icons
+  package's default palette, which is made for dark panels -- and the glyphs
+  are `icons/*.svg` path for path (`mockups/glyph.html`).
+- **The mobile nav is a `<details>`.** Its `<summary>` is the menu button and
+  the TOC below the wide breakpoint is another, so the site has no
+  JavaScript at all.
 - **Syntax highlighting is `style = "class"`** with a light and a dark theme.
   The generated stylesheets are named after zola's highlighter
   (`giallo-light.css`, `giallo-dark.css`) and every span carries *both*
@@ -717,8 +756,18 @@ Things that are the way they are on purpose:
 - **`SSL_CERT_FILE` is set in `nix/docs.nix`.** Zola 0.23 builds a reqwest
   client up front for `load_data` and panics when the sandbox has no CA
   certificates. The site fetches nothing; this only lets the client construct.
-- **The palette is `calebstew.art`'s**, token for token, so the docs read as
-  part of that site rather than as a separate one.
+- **The palette is teal and amber**, the icons' own rule: cool while the
+  daemon works, warm when it is your turn. Teal is the accent, amber is kept
+  for warnings and the user's-turn highlights (the hero's emphasis, the Apply
+  stage). Light tokens on `:root`, dark under `prefers-color-scheme`.
+- **The mark and the social card are rendered in the build.** `nix/docs.nix`
+  copies `icons/app.svg` to `icon.svg` (the favicon and logo), renders it to
+  `icon.png` and `apple-touch-icon.png`, and renders `docs/assets/social.svg`
+  to `social.png` with `resvg --skip-system-fonts` and Inter from nixpkgs, so
+  it is the same on every machine and fetches nothing. `social.png` is the
+  `og:image`, and the file to upload by hand as the repository's social
+  preview (GitHub has no API for it). For a local `zola serve`, copy
+  `icons/app.svg` to `docs/static/icon.svg` first; the copies are gitignored.
 - **The overview leads with a warning, and Zola renders it bare.**
   `github_alerts = true` turns `> [!WARNING]` into a blockquote carrying
   `markdown-alert-warning` and *no label of its own*, so the word "Warning" is

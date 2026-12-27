@@ -271,14 +271,14 @@ in
     # lives here rather than in the package because the icon is the icons
     # package's, and putting that store path in the package would make a
     # palette change recompile the crate. `Icon=` is an absolute path, never a
-    # theme name.
+    # theme name: the application mark (icons/app.svg), not a state badge.
     xdg.dataFile."applications/art.calebstew.NixOSUpdateManager.desktop".text = ''
       [Desktop Entry]
       Type=Application
       Name=NixOS Updates
       NoDisplay=true
       Exec=${lib.getExe cfg.package}
-      Icon=${cfg.iconPackage}/share/icons/hicolor/64x64/status/nixos-update-idle.png
+      Icon=${cfg.iconPackage}/share/icons/hicolor/64x64/apps/nixos-update-app.png
     '';
 
     systemd.user.services.nixos-update-manager = {

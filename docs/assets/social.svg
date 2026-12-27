@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640">
+  <title>nixos-update-manager</title>
+  <!--
+    The social preview card, GitHub's 1280x640. nix/docs.nix renders it to
+    social.png with Inter from nixpkgs (and no system fonts), which is the
+    site's og:image and the file to upload under the repository's Settings ->
+    Social preview. The only artwork with text in it.
+
+    Colours are the site's dark palette (docs/static/style.css). The mark is
+    icons/app.svg, inlined because resvg resolves no external images here;
+    keep the two in step.
+  -->
+  <rect width="1280" height="640" fill="#0d1415"/>
+  <rect width="1280" height="640" fill="url(#glow)"/>
+  <defs>
+    <radialGradient id="glow" cx="0.18" cy="0.1" r="0.9">
+      <stop offset="0" stop-color="#3fd0bd" stop-opacity="0.13"/>
+      <stop offset="1" stop-color="#3fd0bd" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- the mark (icons/app.svg), 232px -->
+  <svg x="104" y="176" width="232" height="232" viewBox="0 0 24 24">
+    <rect x="1" y="1" width="22" height="22" rx="5.5" fill="#0f766e"/>
+    <g fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 5.5v8"/>
+      <path d="m8 10.5 4 4 4-4"/>
+      <path d="M6.5 18h11"/>
+    </g>
+  </svg>
+
+  <g font-family="Inter">
+    <text x="396" y="268" font-size="66" font-weight="600" letter-spacing="-1.5" fill="#e2ebea">nixos-update-manager</text>
+    <text x="398" y="326" font-size="29" fill="#8ca2a0">Checks, builds and applies NixOS + Home-Manager</text>
+    <text x="398" y="366" font-size="29" fill="#8ca2a0">flake updates. Nothing lands without you asking.</text>
+
+    <!-- the three stages; Apply is amber because it is the user's turn -->
+    <g font-size="22" font-weight="600">
+      <rect x="398" y="400" width="104" height="42" rx="10" fill="#14302d"/>
+      <text x="450" y="428" text-anchor="middle" fill="#3fd0bd">Check</text>
+      <text x="522" y="428" text-anchor="middle" fill="#566a67">→</text>
+      <rect x="542" y="400" width="96" height="42" rx="10" fill="#14302d"/>
+      <text x="590" y="428" text-anchor="middle" fill="#3fd0bd">Build</text>
+      <text x="658" y="428" text-anchor="middle" fill="#566a67">→</text>
+      <rect x="678" y="400" width="100" height="42" rx="10" fill="#3a2a12"/>
+      <text x="728" y="428" text-anchor="middle" fill="#f2a33a">Apply</text>
+    </g>
+  </g>
+
+  <!-- the baseline, run across the card as the building icon draws it: a
+       faint track with a solid segment growing from the left -->
+  <path d="M104 540h1072" stroke="#3fd0bd" stroke-opacity="0.2" stroke-width="6" stroke-linecap="round"/>
+  <path d="M104 540h660" stroke="#3fd0bd" stroke-width="6" stroke-linecap="round"/>
+</svg>
