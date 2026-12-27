@@ -106,6 +106,33 @@ in
       '';
     };
 
+    remote = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = "origin";
+      example = "upstream";
+      description = ''
+        Git remote a check fetches {option}`mainBranch` from before anything
+        else. When the remote's branch is ahead and fast-forwards from the
+        local one -- another host already pushed an update -- that commit is
+        the update, and no `nix flake update` runs; the apply fast-forwards
+        {option}`mainBranch` to it. Otherwise (nothing new, diverged, or the
+        remote unreachable) the check updates the lock locally as usual.
+        Null checks locally only.
+      '';
+    };
+
+    autoPush = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        After an apply has merged a lock bump of this host's own, push
+        {option}`mainBranch` to {option}`remote`, fast-forward only, so other
+        hosts adopt the same lock. A push that fails is reported as a caveat
+        on the "Update applied" notification; the apply itself stands.
+        Requires {option}`remote`.
+      '';
+    };
+
     # When something fails, the daemon writes a report to its cache directory
     # and opens it in a terminal of its own -- in the editor, or as the opening
     # prompt of a Claude Code session rooted in the flake checkout. These are
@@ -207,6 +234,10 @@ in
         assertion = cfg.mainBranch != cfg.branch;
         message = "services.nixos-update-manager.mainBranch and branch must be different branches.";
       }
+      {
+        assertion = cfg.autoPush -> cfg.remote != null;
+        message = "services.nixos-update-manager.autoPush needs a remote to push to.";
+      }
     ];
 
     home.packages = [ cfg.package ];
@@ -231,6 +262,9 @@ in
             cfg.branch
             "--main-branch"
             cfg.mainBranch
+            # Always passed: an empty name is how "no remote" is spelled.
+            "--remote"
+            (if cfg.remote == null then "" else cfg.remote)
             "--icon-dir"
             "${cfg.iconPackage}/share/icons"
           ]
@@ -258,6 +292,7 @@ in
             cfg.checkInterval
           ]
           ++ lib.optional cfg.autoBuild "--auto-build"
+          ++ lib.optional cfg.autoPush "--auto-push"
           ++ lib.concatMap (name: [
             "--quiet-input"
             name
