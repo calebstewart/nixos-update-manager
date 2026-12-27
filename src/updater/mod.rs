@@ -6,6 +6,7 @@ mod nix;
 mod plan;
 mod progress;
 mod roots;
+mod system_unit;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1480,7 +1481,8 @@ impl Worker {
         let mut home_done = self.home_done(&home_path);
         let mut caveats = Vec::new();
 
-        // The OS part first: run0 escalates through polkit, so the
+        // The OS part first: run0 (or the NixOS module's apply unit)
+        // escalates through polkit, so the
         // authentication dialog comes from the session's agent and no setuid
         // binary is involved. `switch` activates now; `boot` only sets the
         // profile and boot entry. Both are skipped when already done.
@@ -1619,7 +1621,10 @@ impl Worker {
             == Some(home_path)
     }
 
-    /// Run the privileged helper via run0.
+    /// Run the privileged helper: through the NixOS module's
+    /// `nixos-update-apply@.service` when it is installed, so the polkit
+    /// prompt names the unit and the store path (see [`system_unit`]), and
+    /// via run0 otherwise.
     ///
     /// The helper `exec`s `switch-to-configuration`, so its exit status is
     /// that program's. Status 4 is not a failed switch: the profile, the
@@ -1630,6 +1635,9 @@ impl Worker {
     /// already running, which is exactly what the retry guards would then
     /// skip. So it counts as done, with the warning carried as a caveat.
     fn run_system_helper(&self, action: &str, system_path: &str) -> Result<HelperOutcome> {
+        if system_unit::installed() {
+            return system_unit::run(action, system_path);
+        }
         let helper = apply_helper()?;
         log::info!("running system {action} via run0: {system_path}");
         let output = Command::new(run0())
@@ -1868,6 +1876,7 @@ fn is_update_lock(
 }
 
 /// What the privileged helper came back with.
+#[derive(Debug, PartialEq, Eq)]
 enum HelperOutcome {
     /// The profile and boot entry are set and, for `switch`, the activation
     /// ran. `warning` is set when it exited with [`SWITCH_UNITS_FAILED`].
@@ -1904,8 +1913,9 @@ fn units_failed_warning(stderr: &str) -> String {
     }
 }
 
-/// Did run0 fail because authorization was declined or the dialog dismissed,
-/// rather than because the switch itself failed?
+/// Did run0 (or `systemctl start` on the apply unit) fail because
+/// authorization was declined or the dialog dismissed, rather than because
+/// the switch itself failed?
 fn auth_declined(stderr: &str) -> bool {
     let s = stderr.to_lowercase();
     s.contains("access denied") || s.contains("authentication") || s.contains("not authorized")

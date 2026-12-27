@@ -135,6 +135,39 @@ fi
 exec "$@"
 "#;
 
+/// `systemctl`, for the NixOS module's apply unit. Without `unit.installed`
+/// the template is missing, so `cat` fails the way it does on a host without
+/// the module and the apply goes through run0. `start` exits with
+/// `systemctl.declined` (as a dismissed prompt does: status 4, "Access
+/// denied") or `systemctl.fail` (status 1, that file as its stderr) when
+/// they exist; `list-units` prints `failed-units`, if any, the way
+/// `--plain --no-legend` does.
+const SYSTEMCTL: &str = r#"#!/bin/sh
+D='@D@'
+echo "systemctl $*" >> "$D/calls"
+case "$1" in
+cat)
+  if [ -f "$D/unit.installed" ]; then echo '# /etc/systemd/system/nixos-update-apply@.service'; exit 0; fi
+  echo "No files found for $3." >&2
+  exit 1
+  ;;
+start)
+  if [ -f "$D/systemctl.declined" ]; then
+    echo "Failed to start $2: Access denied" >&2
+    exit 4
+  fi
+  if [ -f "$D/systemctl.fail" ]; then cat "$D/systemctl.fail" >&2; exit 1; fi
+  ;;
+list-units)
+  if [ -f "$D/failed-units" ]; then cat "$D/failed-units"; fi
+  ;;
+*)
+  echo "stand-in systemctl: unexpected arguments: $*" >&2
+  exit 1
+  ;;
+esac
+"#;
+
 /// The privileged helper: sets the system profile and, for `switch`, the
 /// running system, the way `nix-env --set` and `switch-to-configuration`
 /// would. `helper.fail` fails before touching either;
@@ -174,10 +207,11 @@ ln -sfn '@STORE@/home-new' '@STATE@/nix/profiles/home-manager'
 "#;
 
 /// Every variable the stand-ins are chosen through.
-const STAND_IN_VARS: [&str; 7] = [
+const STAND_IN_VARS: [&str; 8] = [
     "NIXOS_UPDATE_NIX",
     "NIXOS_UPDATE_APPLY_HELPER",
     "NIXOS_UPDATE_RUN0",
+    "NIXOS_UPDATE_SYSTEMCTL",
     "NIXOS_UPDATE_SYSTEMD_RUN",
     "NIXOS_UPDATE_CURRENT_SYSTEM",
     "NIXOS_UPDATE_SYSTEM_PROFILE",
@@ -248,6 +282,7 @@ impl StandIns {
         for (name, script) in [
             ("nix", NIX),
             ("run0", RUN0),
+            ("systemctl", SYSTEMCTL),
             ("helper", HELPER),
             ("systemd-run", SYSTEMD_RUN),
         ] {
@@ -263,6 +298,7 @@ impl StandIns {
             ("NIXOS_UPDATE_NIX", bin.join("nix")),
             ("NIXOS_UPDATE_APPLY_HELPER", bin.join("helper")),
             ("NIXOS_UPDATE_RUN0", bin.join("run0")),
+            ("NIXOS_UPDATE_SYSTEMCTL", bin.join("systemctl")),
             ("NIXOS_UPDATE_SYSTEMD_RUN", bin.join("systemd-run")),
             ("NIXOS_UPDATE_CURRENT_SYSTEM", dir.join("current-system")),
             ("NIXOS_UPDATE_SYSTEM_PROFILE", dir.join("system-profile")),
@@ -2638,4 +2674,178 @@ fn a_re_check_judges_the_restart_again() {
     assert!(matches!(worker.state, State::UpdatesAvailable(_)));
     assert!(!pending_of(&worker).restart_needed);
     take(&log);
+}
+
+/// A system the apply unit can name. The stand-in store's leaves cannot be
+/// named (they are not in /nix/store), so these call the system half
+/// directly; how its outcome then reads to the user is the run0 tests'.
+const UNIT_SYSTEM: &str =
+    "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-test-host-26.05";
+const UNIT_START: &str = "systemctl start nixos-update-apply@switch:0123456789abcdfghijklmnpqrsvwxyz-nixos-system-test-host-26.05.service";
+
+/// Without the NixOS module the template is missing, and the system half
+/// goes through run0 exactly as it did before there was a unit.
+#[test]
+fn without_the_unit_the_system_half_goes_through_run0() {
+    let (worker, _log, _repo) = fake_worker("unit-absent");
+    let s = StandIns::new(&worker);
+
+    let outcome = worker.run_system_helper("switch", UNIT_SYSTEM).unwrap();
+
+    assert_eq!(outcome, HelperOutcome::Done { warning: None });
+    assert_eq!(
+        s.calls(),
+        vec![
+            "systemctl cat --no-pager nixos-update-apply@.service".to_string(),
+            format!(
+                "run0 --pipe {} switch {UNIT_SYSTEM}",
+                s.dir.join("bin/helper").display()
+            ),
+            format!("helper switch {UNIT_SYSTEM}"),
+        ]
+    );
+}
+
+/// A masked template exits 0 from `systemctl cat` too, printing only that it
+/// is masked. It is not installed: the apply goes through run0.
+#[test]
+fn a_masked_unit_falls_back_to_run0() {
+    let (worker, _log, _repo) = fake_worker("unit-masked");
+    let s = StandIns::new(&worker);
+    s.knob("unit.masked", "");
+
+    let outcome = worker.run_system_helper("switch", UNIT_SYSTEM).unwrap();
+
+    assert_eq!(outcome, HelperOutcome::Done { warning: None });
+    assert_eq!(s.count("systemctl start"), 0);
+    assert_eq!(s.count("run0"), 1);
+}
+
+/// With the module the unit is started instead, by a name that carries the
+/// action and the store path, and run0 is never involved.
+#[test]
+fn with_the_unit_the_system_half_starts_it_instead_of_run0() {
+    let (worker, _log, _repo) = fake_worker("unit-switch");
+    let s = StandIns::new(&worker);
+    s.knob("unit.installed", "");
+
+    let outcome = worker.run_system_helper("switch", UNIT_SYSTEM).unwrap();
+
+    assert_eq!(outcome, HelperOutcome::Done { warning: None });
+    assert_eq!(
+        s.calls(),
+        vec![
+            "systemctl cat --no-pager nixos-update-apply@.service",
+            UNIT_START,
+            "systemctl list-units --state=failed --plain --no-legend --no-pager --full",
+        ]
+    );
+}
+
+/// The unit counts the switch's status 4 as success, so the failed units
+/// are asked for afterwards -- and become the same caveat as through run0,
+/// leaving out the apply unit's own instances.
+#[test]
+fn failed_units_after_a_unit_switch_are_the_status_4_caveat() {
+    let (worker, _log, _repo) = fake_worker("unit-units-failed");
+    let s = StandIns::new(&worker);
+    s.knob("unit.installed", "");
+    s.knob(
+        "failed-units",
+        "fwupd-refresh.service loaded failed failed Refresh fwupd metadata\n\
+         nixos-update-apply@boot:x-nixos-system-y.service loaded failed failed Apply\n\
+         polkit.service loaded failed failed Authorization Manager\n",
+    );
+
+    let outcome = worker.run_system_helper("switch", UNIT_SYSTEM).unwrap();
+
+    let HelperOutcome::Done {
+        warning: Some(warning),
+    } = outcome
+    else {
+        panic!("expected a finished switch with a warning, got {outcome:?}");
+    };
+    assert!(
+        warning.contains("fwupd-refresh.service, polkit.service."),
+        "{warning}"
+    );
+    assert!(!warning.contains("nixos-update-apply@"), "{warning}");
+}
+
+/// `boot` activates nothing, so it has no failed units to report and they
+/// are not asked for.
+#[test]
+fn a_unit_boot_does_not_ask_for_failed_units() {
+    let (worker, _log, _repo) = fake_worker("unit-boot");
+    let s = StandIns::new(&worker);
+    s.knob("unit.installed", "");
+    s.knob(
+        "failed-units",
+        "fwupd-refresh.service loaded failed failed x\n",
+    );
+
+    let outcome = worker.run_system_helper("boot", UNIT_SYSTEM).unwrap();
+
+    assert_eq!(outcome, HelperOutcome::Done { warning: None });
+    assert_eq!(s.count("systemctl list-units"), 0);
+    assert_eq!(s.count("systemctl start nixos-update-apply@boot:"), 1);
+}
+
+/// A dismissed prompt exits 4 from systemctl too. It is a declined apply,
+/// never mistaken for the switch's own status 4.
+#[test]
+fn a_declined_unit_prompt_is_declined_not_a_finished_switch() {
+    let (worker, _log, _repo) = fake_worker("unit-declined");
+    let s = StandIns::new(&worker);
+    s.knob("unit.installed", "");
+    s.knob("systemctl.declined", "");
+
+    let outcome = worker.run_system_helper("switch", UNIT_SYSTEM).unwrap();
+
+    assert_eq!(outcome, HelperOutcome::Declined);
+    assert_eq!(s.count("systemctl list-units"), 0);
+    assert_eq!(s.count("run0"), 0);
+}
+
+/// A failed job is a failed apply, quoting systemctl, which names the unit
+/// and where its log is.
+#[test]
+fn a_failed_unit_is_a_failed_system_half() {
+    let (worker, _log, _repo) = fake_worker("unit-fail");
+    let s = StandIns::new(&worker);
+    s.knob("unit.installed", "");
+    s.knob(
+        "systemctl.fail",
+        "Job for nixos-update-apply@switch:x.service failed because the control process \
+         exited with error code.\nSee \"journalctl -xeu nixos-update-apply@switch:x.service\" \
+         for details.\n",
+    );
+
+    let err = worker
+        .run_system_helper("switch", UNIT_SYSTEM)
+        .unwrap_err()
+        .to_string();
+
+    assert!(err.starts_with("system switch failed:"), "{err}");
+    assert!(err.contains("journalctl -xeu"), "{err}");
+    assert_eq!(s.count("run0"), 0);
+}
+
+/// A path the unit cannot name is refused before anything is started, and
+/// not quietly handed to run0 instead.
+#[test]
+fn a_path_the_unit_cannot_name_starts_nothing() {
+    let (worker, _log, _repo) = fake_worker("unit-refused");
+    let s = StandIns::new(&worker);
+    s.knob("unit.installed", "");
+
+    let err = worker
+        .run_system_helper("switch", "/nix/store/abc-nixos-system-x/../../tmp/y")
+        .unwrap_err()
+        .to_string();
+
+    assert!(err.contains("refusing"), "{err}");
+    assert_eq!(s.count("systemctl start"), 0);
+    assert_eq!(s.count("run0"), 0);
+    assert_eq!(s.count("helper"), 0);
 }

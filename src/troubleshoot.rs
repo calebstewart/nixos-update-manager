@@ -75,8 +75,10 @@ impl Operation {
                     "The apply is idempotent by design: the OS half is skipped when the \
                  system profile already points at the new generation, and the home \
                  half when the home-manager profile does, so retrying is safe and \
-                 resumes rather than repeats. The OS half runs through `run0`, which \
-                 escalates via polkit, and the lock bump is fast-forwarded into \
+                 resumes rather than repeats. The OS half runs through `run0`, or through \
+                 `nixos-update-apply@.service` when the NixOS module installed it (its \
+                 failures are in `journalctl -u 'nixos-update-apply@*'`); both escalate \
+                 via polkit, and the lock bump is fast-forwarded into \
                  `{main}` before home activation -- because activating home can restart \
                  this very daemon. Work out which of those three steps the error \
                  above came from before changing anything."
