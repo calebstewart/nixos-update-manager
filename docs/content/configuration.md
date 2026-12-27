@@ -44,6 +44,7 @@ services.nixos-update-manager = {
 | `checkInterval` | null or span | `null` | Check on this interval unasked (`"30m"`, `"6h"`, `"1h30m"`, `"1d"`). Null means only from the tray. |
 | `autoBuild` | bool | `false` | Build as soon as a scheduled check finds an update. Applying is never automatic. |
 | `quietInputs` | list of string | `[ ]` | Inputs whose movement alone a scheduled check does not notify about. Still updated and built. |
+| `frontend` | `"tray"` or `"strata"` | `"tray"` | A tray item, or a tile in Strata's overlay. See [Strata](#strata). |
 | `terminal` | null or package | `null` | Terminal the troubleshooting entries open in. Null falls back to `$TERMINAL`; with neither, those entries are not offered. |
 | `terminalArgs` | list of string | `[ "-e" ]` | Arguments that make `terminal` run a command. `[ ]` for a terminal that takes it positionally. |
 | `editor` | null or string | `null` | Editor for the failure report, resolved from `PATH`. Null falls back to `$EDITOR`, then `nvim`. |
@@ -199,6 +200,37 @@ access-tokens = github.com=github_pat_...
 See [GitHub's documentation](https://docs.github.com/rest/overview/resources-in-the-rest-api#rate-limiting)
 for the limits themselves.
 
+## Strata
+
+On [Strata](https://github.com/calebstewart/strata) the daemon can be a tile in
+the overlay instead of a tray item:
+
+```nix
+services.nixos-update-manager.frontend = "strata";
+
+programs.strata.overlay.tiles = [
+  "network"
+  "external:art.calebstew.NixOSUpdateManager/updates"
+  "external"
+];
+```
+
+Naming the tile in `programs.strata.overlay.tiles` places it and approves it.
+Without that, the overlay asks once whether to allow it.
+
+The tile shows the state ("Up to date", "12 packages", "Building 42%") with
+one more line under it, and its list holds the same actions as the tray menu,
+with *Check for updates* last. Rows that cannot do anything at the moment are
+left out, and the tile has no *Quit*: the daemon is a session service.
+Notifications are the same as with the tray.
+
+If the tile is denied, or nothing provides Strata's tile service for 10
+seconds, the tray item appears in its place, so the daemon always has
+somewhere to click. That 10 seconds also counts from startup, and a quick
+restart of Strata does not bring the tray item up. When the tile is approved
+later (Strata starts, or you allow it from the palette's Permissions mode), the
+tile takes over again and the tray item goes away.
+
 ## Troubleshooting entries
 
 When a check, build or apply fails, the menu and the error notification grow
@@ -280,6 +312,7 @@ nixos-update-manager --flake PATH [--branch NAME] [--main-branch NAME] [--host N
     [--editor CMD] [--claude PATH] [--review-dialog PATH]
     [--remote NAME] [--auto-push]
     [--check-interval SPAN] [--auto-build] [--quiet-input NAME]...
+    [--frontend tray|strata]
 ```
 
 | Flag | Environment | Default |
@@ -301,6 +334,7 @@ nixos-update-manager --flake PATH [--branch NAME] [--main-branch NAME] [--host N
 | `--check-interval SPAN` | `NIXOS_UPDATE_CHECK_INTERVAL` | off |
 | `--auto-build` | `NIXOS_UPDATE_AUTO_BUILD` | off |
 | `--quiet-input NAME` | `NIXOS_UPDATE_QUIET_INPUTS` (comma-separated) | none; repeatable |
+| `--frontend tray\|strata` | `NIXOS_UPDATE_FRONTEND` | `tray` |
 
 `--host` and `--user` name the flake attributes to build:
 `nixosConfigurations.<host>` and `homeConfigurations."<user>@<host>"`. Override

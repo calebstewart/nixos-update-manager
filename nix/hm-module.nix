@@ -133,6 +133,23 @@ in
       '';
     };
 
+    frontend = lib.mkOption {
+      type = lib.types.enum [
+        "tray"
+        "strata"
+      ];
+      default = "tray";
+      defaultText = "\"tray\"";
+      description = ''
+        Where the daemon shows itself. `"tray"` is a StatusNotifierItem with
+        a contextual menu. `"strata"` is one tile in Strata's overlay instead,
+        `external:art.calebstew.NixOSUpdateManager/updates`; name it in
+        `programs.strata.overlay.tiles` to place it and approve it without
+        asking. If the tile is denied, or Strata is not running, the tray
+        item stands in until the tile is approved.
+      '';
+    };
+
     # When something fails, the daemon writes a report to its cache directory
     # and opens it in a terminal of its own -- in the editor, or as the opening
     # prompt of a Claude Code session rooted in the flake checkout. These are
@@ -267,6 +284,8 @@ in
             (if cfg.remote == null then "" else cfg.remote)
             "--icon-dir"
             "${cfg.iconPackage}/share/icons"
+            "--frontend"
+            cfg.frontend
           ]
           ++ lib.optionals (cfg.terminal != null) [
             "--terminal"
