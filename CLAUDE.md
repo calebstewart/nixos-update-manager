@@ -13,31 +13,41 @@ src/
 ├── main.rs          # the daemon: tray, worker thread, scheduler
 ├── lib.rs           # the wire types shared by daemon and dialog (only this)
 ├── bin/review.rs    # nixos-update-review, the GTK4/libadwaita dialog
-├── config.rs        # clap args -> Config; installable strings
+├── config.rs        # clap args -> Config; installable strings; branch-name validation
 ├── state.rs         # State machine + persisted PendingUpdate (state.json)
 ├── tray.rs          # ksni StatusNotifierItem and the contextual menu
-├── notify.rs        # notify-rust notifications with action buttons
+├── ui.rs            # the Ui trait: what the worker pushes to a frontend, and Fanout
+├── notify.rs        # notify-rust notifications with action buttons; the Notify trait the worker holds
+├── strata.rs        # the Strata overlay tile frontend (--frontend strata)
+├── control.rs       # art.calebstew.NixOSUpdateManager1 on the session bus: one more Ui
+├── client.rs        # status / check / build subcommands, clients of control.rs
 ├── icons.rs         # loads the rendered PNGs into SNI pixmaps / dbusmenu icon-data
 ├── review.rs        # spawns the dialog, reads its choice on a detached thread
 ├── troubleshoot.rs  # failure report writer + editor / Claude launchers
 ├── cancel.rs        # SIGINT to the running nix child from the tray thread
+├── test_support.rs  # #[cfg(test)] only: write_executable, scratch_dir, env_lock()
 └── updater/
-    ├── mod.rs       # Worker: check / build / apply / restore
-    ├── git.rs       # worktree, blocked detection, fast-forward merge
+    ├── mod.rs       # Worker: check / build / apply / restore (run0, systemd-run and the system paths are NIXOS_UPDATE_* test seams)
+    ├── git.rs       # worktree, fetch / adopt, fast-forward merge, push
+    ├── boot.rs      # kernel / initrd / modules vs /run/booted-system: restart needed
+    ├── system_unit.rs  # the system half through nixos-update-apply@.service
     ├── nix.rs       # nix subprocess wrappers (NIXOS_UPDATE_NIX test seam)
     ├── plan.rs      # dry-run parser -> BuildPlan
     ├── progress.rs  # --log-format internal-json parser -> fraction
     ├── roots.rs     # eval-only package diff of systemPackages / home.packages
     ├── diff.rs      # nix store diff-closures parser
-    └── inputs.rs    # `nix flake update` stderr parser -> input changes
+    ├── inputs.rs    # `nix flake update` stderr parser -> input changes
+    └── tests/pipeline.rs  # the worker end to end against stand-in nix, run0, helper, systemd-run and profiles
 apply-system.sh      # privileged half, installed to libexec, run via run0
+apply-unit.sh        # the same half as a unit: validates the instance name, execs apply-system.sh
 nix/package.nix      # buildRustPackage; wraps each binary separately
 nix/icons.nix        # runCommand + resvg; colours are arguments
-nix/hm-module.nix    # services.nixos-update-manager
+nix/hm-module.nix    # services.nixos-update-manager (Home-Manager)
+nix/nixos-module.nix # nixosModules.default: nixos-update-apply@.service and its polkit rule
 nix/docs.nix         # zola build of docs/, a plain callPackage derivation
 docs/                # the documentation site (Zola), deployed to GitHub Pages
 ├── config.toml      # base_url is a *sub-path* of calebstew.art
-├── content/         # _index.md (overview), installation.md, configuration.md
+├── content/         # _index.md (overview), installation.md, configuration.md, control.md (scripting)
 ├── templates/       # base + page + index + toc, minijinja
 └── static/style.css # same palette as calebstew.art
 .github/workflows/pages.yml   # nix build .#docs -> upload-pages-artifact -> deploy-pages
@@ -49,7 +59,7 @@ docs/                # the documentation site (Zola), deployed to GitHub Pages
 nix build                 # the daemon (runs cargo test in the sandbox)
 nix build .#nixos-update-manager-icons
 nix build .#docs          # the documentation site
-nix flake check           # both packages + the docs + treefmt --ci
+nix flake check           # both packages + the docs + the NixOS module + treefmt --ci
 nix fmt                   # nixfmt + rustfmt
 nix develop               # cargo/rustc/clippy/rust-analyzer + zola + GTK stack
 cargo test                # inside the dev shell
@@ -58,10 +68,46 @@ cargo test                # inside the dev shell
 The dev shell exports `NIXOS_UPDATE_APPLY_HELPER` and `NIXOS_UPDATE_ICON_DIR`
 so `cargo run -- --flake <checkout>` behaves like the installed daemon.
 
+Tests that set any stand-in variable (`NIXOS_UPDATE_NIX`, the seams in
+`updater/mod.rs` -- `NIXOS_UPDATE_RUN0`, `_SYSTEMD_RUN`, `_CURRENT_SYSTEM`,
+`_SYSTEM_PROFILE` -- `NIXOS_UPDATE_SYSTEMCTL`, `XDG_STATE_HOME`) hold
+`test_support::env_lock()` for as long as it is set; `StandIns` in
+`updater/tests/pipeline.rs` does this for you. So do the config tests that
+parse `Args`, because clap reads the environment at parse time. New source
+files must be `git add`ed (or `git add -N`) before any `nix` command: the flake
+only sees tracked files, and `nix develop` itself builds the package (the dev
+shell's `NIXOS_UPDATE_APPLY_HELPER` points into it), so a failing test or an
+untracked module makes even `nix develop` fail. `nix/package.nix` carries
+`nativeCheckInputs = [ git ]` because the `git.rs` tests drive a real git in
+the sandbox. There is no VM test; the unit is covered by `checks.nixos-module`
+(it evaluates and keeps the settings an apply depends on) and the pipeline
+tests drive `apply-unit.sh` and `apply-system.sh` against stand-ins.
+
 ## Conventions
 
 - Every `--flag` has a `NIXOS_UPDATE_*` environment equivalent. `--flake` is
-  required; there is no sensible default for someone else's checkout.
+  required; there is no sensible default for someone else's checkout. A
+  repeatable flag (`--quiet-input`, `--terminal-arg`) takes a comma-separated
+  environment value, and clap applies the same delimiter to the flag, so such
+  an argument cannot contain a comma.
+- `main` below means the configured `--main-branch` (`mainBranch` in the
+  module, `main` by default), always resolved as `refs/heads/<name>`
+  (`git::branch_ref`) so a tag, a remote-tracking ref or `HEAD` of that name
+  can never stand in for it. `config.rs` validates it at startup
+  (`git check-ref-format --branch`, literal: no `HEAD`, `refs/`, `@{-1}` or
+  leading `-`) and refuses one equal to `--branch`, because the worktree
+  `-B`/`reset --hard`s that branch. The persisted field keeps the name
+  `main_rev` because it is part of state.json: do not "fix" it.
+- A test that runs a script it wrote itself must write it with
+  `test_support::write_executable`, never `std::fs::write`. The tests run in
+  parallel threads of one process, and a fork on any other thread inherits the
+  still-open writable descriptor (`O_CLOEXEC` only closes it at that child's
+  exec), so `execve` of the script fails with `ETXTBSY` ("Text file busy"),
+  about 1 run in 25. `write_executable` writes the file from a short-lived
+  `/bin/sh` child, so this process never holds a writable descriptor to it.
+  Scratch directories come from `test_support::scratch_dir`, which is per-PID
+  so two `cargo test` runs on one machine do not overwrite each other's
+  scripts.
 - No freedesktop icon names anywhere. Tray icons go out as SNI pixmaps, menu
   icons as dbusmenu `icon-data`, notifications get absolute PNG paths.
 - `nix fmt` uses `nixfmt-tree` extended with rustfmt; `checks.formatting`
@@ -71,7 +117,9 @@ so `cargo run -- --flake <checkout>` behaves like the installed daemon.
   its options keep a source position for consumers' option documentation.
   Keep `defaultText` values as strings, never derivations.
 - Nothing in `nix/` reads flake inputs; `nix/package.nix`, `nix/icons.nix` and
-  `nix/docs.nix` are plain `callPackage` derivations.
+  `nix/docs.nix` are plain `callPackage` derivations. `nix/nixos-module.nix`
+  follows the home module: it takes `self`, is wrapped in flake.nix with a
+  `_file`, and reads no inputs.
 
 ## Check, build and apply
 
@@ -82,8 +130,9 @@ the action for the stage it is in:
    `environment.systemPackages` and `home.packages` old-vs-new by name and
    version (`builtins.parseDrvName`, in the `--apply`, so the split is nix's
    own), and dry-runs a build of both toplevels for the plan: *N paths to
-   fetch (X MiB), M derivations to build locally*. Seconds, and nothing lands
-   in the store -- which is what makes `checkInterval` viable.
+   fetch (X MiB), M derivations to build locally*. Seconds, and nothing is
+   built -- only the sources of the inputs that moved are fetched. That is
+   what makes `checkInterval` viable.
 2. **Build** (`Build update` in the tray, `Build` in the notification and the
    dialog, or `autoBuild`) runs the two `nix build`s with `--log-format
    internal-json` and streams progress. The fraction is *(paths fetched +
@@ -96,10 +145,16 @@ the action for the stage it is in:
    is blocked reading the pipe) and is checked before the exit status, since an
    interrupted nix exits non-zero.
 3. **Review / Apply**: `diff-closures` against what is running, the four
-   modes, `run0`.
+   modes. The system half goes through `nixos-update-apply@.service` when the
+   NixOS module is installed, `run0` otherwise.
 
 Things that are the way they are on purpose:
 
+- **The worktree refresh is `checkout --force -B` + `reset --hard` + `clean
+  -fdx`.** The previous check's lock bump is left uncommitted on disk, and a
+  plain checkout refuses to overwrite it once `main`'s own lock moves, which
+  used to fall through to a full recreate on every check. The recreate path is
+  only for a genuinely broken worktree.
 - **The roots diff, not the derivation graph.** Diffing the `.drv` closures
   needs no build either, and was measured across two generations: 752
   "changed" names against 141 real ones, because build-time inputs (patches,
@@ -107,9 +162,97 @@ Things that are the way they are on purpose:
   still gave ~70 % recall. The roots diff is exact for what the user asked to
   install; the closure diff after the build is the complete picture.
 - **`Unchanged` is a check outcome.** The same `main` rev with the same
-  `flake.lock` blob (`lock_hash`) is the same update, so a re-check leaves a
-  pending update alone -- including a *built* one. That is also what lets a
-  scheduled check stay silent: it notifies only on something new.
+  `flake.lock` blob (`lock_hash`) and the same adopted commit (below) is the
+  same update, so a re-check leaves a pending update alone -- including a
+  *built* one. That is also what lets a scheduled check stay silent: it
+  notifies only on something new.
+- **Quiet inputs stay updated; they only lose the notification.** `quietInputs`
+  (`--quiet-input`) names inputs the user develops, which move many times a
+  day. They are bumped, checked and (under `autoBuild`) built like any other,
+  and the tray shows the update; a *scheduled* check just does not notify when
+  every non-quiet entry in the parsed input list is one the previous pending
+  update already carried, identically. An input counts as quiet when its attr
+  path is a quiet name or lies under one (`my-dev/nixpkgs`), matched on whole
+  `/` segments, never a bare string prefix (`my-dev` is not `my-devtools`).
+  Nothing is quiet unless at least one quiet input actually moved, so an empty
+  parse (the `inputs.rs` decoration failing) and an empty `quietInputs` both
+  notify exactly as before; the accepted cost is that a non-quiet entry the
+  parser drops while a quiet one parses makes that check silent. A manual
+  check always reports. The comparison is against the previous pending update,
+  not "all moved inputs are quiet", because the input list is always
+  main->new: with an unapplied nixpkgs update pending, every dev commit would
+  otherwise re-announce nixpkgs, which is the very nag the option exists to
+  stop. Under `autoBuild` only a *built* previous update vouches for the
+  movement: the announcement is then the build's, so an unbuilt previous update
+  (a failed, cancelled or killed build) was never offered and its inputs were
+  never "told about".
+- **The remote comes before `nix flake update`.** With several hosts on one
+  repository, each daemon used to commit its own lock bump to its own `main`,
+  and the histories diverged on `flake.lock`. A check now fetches `--remote`'s
+  (default `origin`; `--remote ""` turns it off) main branch into its
+  remote-tracking ref first, with `GIT_TERMINAL_PROMPT=0` because the daemon
+  has no terminal. When that ref is ahead and `main` fast-forwards to it, the
+  commit *is* the update: the old roots and the baseline are evaluated with the
+  worktree still on `main` at its own lock (nothing to set aside), then the
+  update branch is `reset --hard` onto the commit and `PendingUpdate.adopted`
+  records it. Only when the remote has nothing new (equal, behind, diverged,
+  missing, unreachable) does the check bump the lock itself. A failed fetch
+  goes by the last fetched ref: those commits are already local, and bumping
+  instead would mint the second lock this exists to avoid. `adopted` is part
+  of the update's identity, next to `main_rev` and `lock_hash`, and every "does
+  the worktree still hold the update" guard also checks that the branch is
+  still on it: a remote commit that changed only configuration carries
+  `main`'s own lock, so the lock alone would pass a reset worktree and the
+  merge would read as already done. An adopted update's input list is empty,
+  because no `nix flake update` printed one. Applying one fast-forwards `main`
+  to the adopted commit; nothing is committed.
+- **`autoPush` pushes right after the merge, before home activation**, for the
+  same reason the merge goes there. No `+` on the refspec, so it is
+  fast-forward only. A failure is a caveat on "Update applied", like a failed
+  merge. Adopted updates are never pushed: the commit came from the remote.
+  `--auto-push` without a remote is refused at startup.
+- **A restart is detected, never performed.** After the build, the new system's
+  `kernel`, `initrd` and `kernel-modules` links are compared with
+  `/run/booted-system` (`updater/boot.rs`, readlinks only). A difference sets
+  `PendingUpdate.restart_needed`, and the one-click apply on every surface
+  becomes `HomeAndBoot`. The default travels through `ReviewRequest.modes[0]`,
+  not through the new field, so a dialog that predates `restart_needed` still
+  defaults correctly; the field only drives the banner, which is why it did
+  not bump `PROTOCOL_VERSION` (the dialog checks for equality). *Restart
+  pending* is a computed property, not a `State`: it is booted-vs-**profile**
+  (so a `HomeAndBoot` apply counts), recomputed at startup and after every
+  check and apply outcome, and pushed through `Ui::set_restart_pending` only on
+  a change. It is orthogonal to the update states, so a pending update's text
+  wins and the tooltip carries both. Unknown (no `/run/booted-system`, no
+  `kernel` link) is never a restart. The booted path is `Config.booted_system`
+  so the tests can aim it at a link tree without the environment lock.
+- **A built update is only as good as the lock in the worktree.** The
+  out-links prove what was built, not that the lock it was built from still
+  exists: every check starts by hard-resetting the worktree onto `main`, so a
+  check that fails after that point leaves a built update in `state.json` whose
+  lock is gone. `restore()`, `do_apply` and `merge_back` therefore all require
+  the worktree's (or the branch's) `flake.lock` to hash to `lock_hash` -- or,
+  for a state file from before `lock_hash` existed, to differ from `main_rev`'s
+  lock. Without that, `merge_back` saw no lock change and `main == branch`,
+  took "already merged" and returned `Ok`: the new system ran while `main` kept
+  the old lock.
+- **A rate-limited scheduled check is a quiet retry, not a failure.** `nix
+  flake update` makes one GitHub REST request per direct `github:` input on
+  every run, ignoring `tarball-ttl` (measured on nix 2.35: transitive inputs
+  come from their own lock files and cost nothing, tarballs come from
+  `github.com/.../archive/` and do not count), against an unauthenticated
+  budget of 60 an hour per IP. nix fails after one request with `HTTP error
+  403`/`429` and GitHub's "rate limit exceeded" body, and that pair -- never
+  either alone, which would also swallow a bad token or a private repo -- is
+  what `rate_limited()` matches. A scheduled check refused that way puts back
+  the state it found, including the pending update's lock, which
+  `ensure_worktree` had already reset (without that the next check sees no
+  `previous`, calls the update new and deletes a finished build's out-links),
+  and retries within the hour. Three in a row (`QUIET_RATE_LIMITS`) and the
+  next is an ordinary failure, so a flake that is over budget every time still
+  says so. The retry also puts an adopted update's worktree back on the
+  adopted commit. Manual checks always report. The fix for users is
+  `access-tokens`.
 - **Progress is throttled at the source.** A five-path build emits ~7000
   records and every `tray.update` makes ksni re-hash every pixmap, so the tray
   and notification are refreshed on a whole-percent change and at most once a
@@ -117,7 +260,10 @@ Things that are the way they are on purpose:
 - **Every notification either expires or has an owner.** A notification is
   shown with `Timeout::Never` only when something is going to take it down:
   the stage banner ("Checking for updates", "Applying updates") and the build's
-  progress bar last exactly as long as their stage, and the two actionable ones
+  progress bar last exactly as long as their stage (on the Strata frontend
+  the check banner and the progress notification are not shown at all, so
+  their Slots stay empty -- the tile shows both; "Applying updates" is kept),
+  and the two actionable ones
   -- the pending update's `Build` / `Apply now` and the failure's report
   buttons -- are withdrawn when their button stops meaning anything (the build
   or apply has started; the next success cleared the failure) and on quit,
@@ -125,7 +271,12 @@ Things that are the way they are on purpose:
   nobody owns, carry a timeout instead. The exception is `Notifier::error`:
   `Critical` is the one urgency the major servers refuse to expire, so a
   timeout there would be ignored, and it reports something that already
-  happened, so no later transition withdraws it either.
+  happened, so no later transition withdraws it either. A scheduled find on
+  Strata goes out with `Urgency::Low` (the notification centre, no toast; still
+  `Timeout::Never`, still owned by the pending Slot and withdrawn as before),
+  and a manual check is unchanged. Every notification on both frontends carries
+  the `desktop-entry` hint `art.calebstew.NixOSUpdateManager`, which the home
+  module's desktop entry (see Icons) answers.
 - **Owned notifications live in a `Slot`, and the two actionable ones wait on
   an id rather than a handle.** `NotificationHandle::wait_for_action` consumes
   the handle, so a thread parked in it is a notification nothing can close;
@@ -138,35 +289,110 @@ Things that are the way they are on purpose:
   suppresses it rather than leaving something on screen that was already meant
   to be gone. The stage banner and the progress bar are additionally
   `Hint::Transient`, so closing them leaves nothing in the notification centre.
-- **Blocked is a state, not an error.** Any `git status --porcelain
-  --untracked-files=all` output blocks check, build and apply: the worktree
-  builds from committed `main`, so uncommitted work would be invisible to the
-  build and then fought over when the lock bump is fast-forwarded back. The
-  daemon refuses rather than stashing, says so once (notification on the
-  transition only), and re-polls every 30 s so the tray clears itself after a
-  commit. It is checked in `restore()` *before* state.json is validated, because
-  validation discards the file on failure and a dirty checkout is no reason to
-  lose a pending update.
+- **Notifications wait for a server, the worker does not.** At login the
+  daemon can start before anything owns `org.freedesktop.Notifications`, and a
+  send then fails with `ServiceUnknown` -- which once lost the blocked notice
+  outright, since it is sent once, on the transition. So `notify.rs` holds
+  every notification in a `Gate` until `GetServerInformation` answers (polled
+  every 500 ms on a thread of its own, for at most 60 s), then delivers the
+  queue in order and runs everything inline from then on.
+  `GetServerInformation`, not `NameHasOwner`, because an activatable server has
+  no owner until a call starts it. Queued owned notifications still read their
+  slot's epoch when they are asked for, so a stage that ends before the server
+  appears never shows its banner; the build's progress bar is the one thing
+  not held back -- it returns a handle to the worker, so before the server it
+  is simply the tray's alone.
+- **Blocked is a refused apply, not a dirty checkout.** Check and build read
+  only committed `main` through the worktree, so uncommitted work cannot affect
+  them and they never block. The hazard is at apply time: if the running system
+  was not built from committed `main`, applying an update built from `main`
+  silently replaces it. So a check also evaluates `main`'s system and home
+  toplevels at `main`'s *own* lock (the bumped lock is set aside in the
+  worktree and restored byte for byte, verified against `lock_hash`) and
+  records them as `PendingUpdate.baseline`. Equal to `/run/current-system` and
+  the home profile means the update is exactly the lock bump. Different (a
+  rollback, an unswitched commit, a build from uncommitted work) means it also
+  carries or reverts other changes, and the tray and the notification say so.
+  The baseline is only evaluated once the lock has moved, so an up-to-date
+  check stays at two evaluations. A half also matches when it runs the update's
+  own build, which is a partial apply, not drift. What runs can move without
+  `main` moving, so the comparison is redone on restore, on an unchanged
+  re-check and after the build. Apply is refused only when `flake.lock` itself
+  is modified, or when the checkout is dirty and the baseline differs or is
+  *unknown* (it did not evaluate, or `state.json` predates it; refusing is the
+  safe side). The daemon never stashes. It says so once (notification on the
+  transition only) and re-polls every 30 s, leaving through `restore()`, which
+  no longer looks at the working tree at all. A manual check while Blocked
+  runs; scheduled ones skip. The baseline is daemon-only and never crosses the
+  pipe. Known limitation: a configuration that embeds `self.rev` /
+  `self.dirtyRev` has a toplevel that depends on the commit, so after a daemon
+  apply its next baseline differs from what runs and it sees "includes other
+  changes" and a dirty-checkout refusal.
 - **The scheduler lives in the daemon, not a systemd timer.** It has to know
-  daemon state (never during a build or apply, not while blocked, reset by a
-  manual check), the daemon has no control socket a timer could poke, and its
+  daemon state (never during a build or apply, not while an apply is refused,
+  reset by a manual check), a timer could only poke the control interface's
+  `Check`, which is a manual check and always reports, and its
   lifetime already is the session. The loop is `recv_timeout` over the worker's
   own schedule, capped at an hour because `Instant + Duration::MAX` panics.
 - **A failed build leaves the update pending and unbuilt**, hidden behind the
   failure block until the next successful check -- the same convention as a
   failed apply.
 - **Home activation runs in a transient unit** (`systemd-run --user --wait
-  --pipe --collect`), never as a child of the daemon. The new generation
-  nearly always carries a changed `nixos-update-manager.service`, and
-  sd-switch stops every changed unit before it starts any -- so when the
-  `activate` script sat in the daemon's cgroup, stopping the daemon killed the
-  activation between those two phases and left the shell, the polkit agent and
-  the daemon itself stopped with nothing to start them. The daemon can still
-  be stopped before the script returns; the lock merge already happens before
-  activation for that reason, and `restore()` treats a persisted update whose
-  two paths are what the system runs as *applied* -- checked before
+  --collect`), never as a child of the daemon. The new generation nearly always
+  carries a changed `nixos-update-manager.service`, and sd-switch stops every
+  changed unit before it starts any -- so when the `activate` script sat in the
+  daemon's cgroup, stopping the daemon killed the activation between those two
+  phases and left the shell, the polkit agent and the daemon itself stopped
+  with nothing to start them.
+- **The activation's output goes to `<cache_dir>/home-activation.log`, never
+  `--pipe`.** The pipe's read end is the `systemd-run` client, a child of the
+  daemon in its cgroup, so stopping the daemon killed it; sd-switch's next
+  write then hit EPIPE, and it panicked before it started anything, leaving the
+  daemon stopped. The file (`StandardOutput=truncate:`, stderr on the same
+  file) outlives both processes, and a failed activation quotes its last 40
+  lines. The `systemd-run` stand-in in `pipeline.rs` honours that property.
+- **Main having moved is not by itself a stale update.** The daemon can still
+  be stopped before the activation script returns, or the script can fail; the
+  lock merge already happens before activation for that reason. So `restore()`
+  and `apply` judge `main` against the update (`MainAt`). Still at `main_rev`
+  (*Checked*), or on the update's *own* merge (*Merged*: the adopted commit, or
+  one commit on `main_rev` that changes only `flake.lock`, to the update's
+  lock, recognised by content, not by "main == update branch"), the update is
+  pending, and a retry skips the half already done (`os_done` / `home_done`).
+  Moved any other way, it is stale. `restore()` treats a persisted update whose
+  two paths are what the system runs as *applied* -- checked first, before
   `main_rev`, which the merge has legitimately moved -- and sends the "Update
-  applied" notification the old daemon never got to.
+  applied" notification the old daemon never got to. A check after such a
+  partial apply finds `main`'s lock already current and returns `Unchanged`,
+  not up to date, so the half still pending is not dropped.
+- **With the NixOS module, the system half is a unit, not `run0`.** `run0`
+  starts a transient unit, and polkit is asked before that unit exists, so the
+  prompt cannot say what will run. `nixosModules.default` installs
+  `nixos-update-apply@.service`. The daemon starts
+  `nixos-update-apply@<switch|boot>:<store name>.service` when `systemctl cat`
+  finds the template (checked at every apply, so adding or removing the module
+  needs no daemon restart, and a masked template falls back to `run0`), and
+  uses `run0` otherwise. A flag set by the module would mean configuring both
+  the NixOS and the Home-Manager side. The instance is validated, never
+  escaped: anything `systemd-escape` would change is refused (allowed:
+  `[A-Za-z0-9:_.-]`, containing `-nixos-system-`, at most 255 characters), and
+  the unit takes the raw `%i`. So the prompt is readable, and a `\x2f` is a
+  refused backslash rather than a `/`. `apply-unit.sh` checks the same
+  allowlist, and `apply-system.sh` still validates its two arguments (and
+  refuses a path below a toplevel). A path the unit cannot name is an error,
+  not a silent fallback to `run0`. `systemctl`, like `run0`, comes from PATH and
+  not the wrapper (`NIXOS_UPDATE_SYSTEMCTL` is the test seam). The optional
+  polkit rule (`passwordlessGroup`, off by default) is limited to
+  `verb == "start"` on names matching the same allowlist, and amounts to root.
+- **Status 4 through the unit:** `systemctl start` cannot return the helper's
+  status, so the unit has `SuccessExitStatus=4`. A failed instance would make
+  every later switch exit 4, so the unit also has
+  `CollectMode=inactive-or-failed`. The daemon lists the failed units itself
+  after a `switch` (`units_failed_warning`, leaving the module's own instances
+  out; `boot` activates nothing and is not asked). `systemctl`'s own exit 4 is
+  a declined prompt (`EXIT_NOPERMISSION`), checked on stderr first and never
+  read as the switch's status. The unit is `restartIfChanged = false` and
+  `X-StopOnRemoval=false`, because the switch it runs nearly always changes it.
 - **Exit status 4 from `switch-to-configuration` is a finished switch, not a
   failed one.** The profile, boot entry and activation are all done by then;
   the status only says some unit is `failed` afterwards, and it lists *every*
@@ -211,7 +437,9 @@ Things that are the way they are on purpose:
   contract between two binaries, so a rename that compiles on both sides would
   otherwise fail silently at runtime. `PROTOCOL_VERSION` exists because a home
   activation can leave an old daemon running against a new dialog until the
-  unit restarts.
+  unit restarts. It checks for equality, so an additive, display-only
+  `#[serde(default)]` field (`restart_needed`) does not bump it: a bump would
+  make an old dialog reject a request it would otherwise render correctly.
 - **GTK4, not Qt.** The Rust bindings are C-ABI and mature, so there is no
   `cxx-qt` C++ glue and no libstdc++ ABI hazard between the plugin and the
   host. libadwaita picks up the desktop's named colours, so the dialog is
@@ -245,6 +473,87 @@ Things that are the way they are on purpose:
   by hand gives each binary only what it needs. The daemon finds the dialog as
   a *sibling* of its own executable, which survives makeWrapper because both
   wrappers stay in `$out/bin`.
+
+## Strata frontend
+
+`--frontend strata` (`frontend = "strata"` in the module) replaces the tray
+item with one `menu` tile in Strata's overlay (`src/strata.rs`),
+`art.calebstew.NixOSUpdateManager/updates`. The daemon owns that bus name
+because Strata checks a non-Flatpak app id against the caller's owned names.
+The worker sees only `Ui`; `Config.frontend.is_strata()` is how a module words
+things differently. The default is `tray`.
+
+Things that are the way they are on purpose:
+
+- **The rows are the tray's contextual block, flattened, with Check last.** A
+  tile row has no `enabled`, so a row that cannot act right now is left out
+  rather than shown dead. Checking and Applying therefore have no rows, and
+  Building has only Cancel, which goes through the `Canceller` as in the tray.
+  There is no Quit row: the daemon is a session service, and Quit in the
+  overlay would lose update checks with no way back from the same UI. A
+  `select` for a row not in the current list raced a state change and is
+  dropped. The precedence is the tray's: Blocked > Building > recorded failure
+  > pending update. The Claude row shows whenever a failure is recorded; only
+  "Open failure report" needs a terminal.
+- **The glyph is hand-written path data, not generated from `icons/`.** Strata
+  strokes `glyph-path` in its own colour with no fill or dash array, so the
+  dashed baseline is written as segments and the solid arrowhead as a closed
+  outline, and colour is lost. `icons/*.svg` stay the source of truth; when
+  they change, update the constants in `strata.rs`. The error dot is `h.01`,
+  not zero-length: Strata strokes on a canvas, which prunes zero-length
+  subpaths (Strata's own glyphs do the same). The building bar at 0 % is
+  omitted, because a round cap would draw a dot; its length is `16·percent/100`
+  in tenths, per whole percent.
+- **Signals are believed only from the Strata name's current owner.** Any peer
+  can send a signal with Strata's interface and path. Every `NameOwnerChanged`
+  that gives the name an owner is a fresh strata-core with none of our tiles,
+  so the tile is registered again with the current state.
+- **The tray item stands in when the tile cannot be the UI**: the tile is
+  denied, `Register` fails, or the Strata name has had no owner for 10 s
+  (`ABSENT_GRACE`, counted from startup too). `pending` does not count,
+  because the overlay's request row is itself visible. An approved tile takes
+  the UI back and the tray item is withdrawn. The 10 s matches Strata keeping a
+  closed app's tile dimmed for 10 s, so a strata-core restart does not flash a
+  tray item. With no session bus at all the tray item is shown for good.
+- **Updates are diffed and coalesced to one per 100 ms** on the tile thread,
+  because Strata draws at most ten a second. The thread polls the bus every
+  50 ms, and `Ui::shutdown` waits for it (up to 2 s) so the tile is removed
+  before the process exits.
+- **Notifications are quieter here**: see "Every notification either expires or
+  has an owner".
+
+## Control interface
+
+`art.calebstew.NixOSUpdateManager1` at `/art/calebstew/NixOSUpdateManager` on
+the session bus (`src/control.rs`), and the `status`, `check` and `build`
+subcommands that are its clients (`src/client.rs`). Documented for users in
+`docs/content/control.md`.
+
+Things that are the way they are on purpose:
+
+- **The control interface is one more `Ui`, not a worker feature.** `ui::Fanout`
+  feeds it beside the frontend, so the worker knows nothing of it. It queues
+  one `PropertiesChanged` per change rather than diffing on each poll, so a
+  `--wait` client cannot miss a `checking` that ends within one poll.
+- **The bus name is owned on both frontends, by one connection.** On Strata it
+  is the tile's connection, because Strata checks the registering connection
+  owns the app id. On the tray it is a connection of its own
+  (`control::spawn`). A daemon that cannot have the name runs without the
+  interface. Method dispatch is written by hand on the `dbus` crate already in
+  the tree.
+- **No Apply on the bus.** `Check()` and `Build()` only. Apply changes the
+  running system and asks for a password, so it stays behind a click. Like the
+  tray and the dialog, the interface carries no authority: the worker
+  re-checks every command, and answers `Busy` or `NothingToBuild` as errors.
+- **With no subcommand the binary is the daemon.** `subcommand_negates_reqs`
+  keeps `--flake` required for the daemon alone. The exit codes (0 up to date,
+  done or queued; 10 update available; 2 failed or blocked; 3 not running; 4
+  busy or refused) and the `status --json` spelling are a documented contract,
+  pinned by tests. A recorded failure exits 2 even in `updates-available`, as
+  the tray lets a failure win; `build --wait` exits 0 only when the update ends
+  up built, and gives up with 2 if the daemon has not started the request
+  within 60 s. `tray::status_line` is a free function so `Summary` is the
+  tray's line verbatim.
 
 ## Failure reports
 
@@ -283,8 +592,16 @@ Things that are the way they are on purpose:
 - **`editor` is a PATH-resolved string, `claudePackage` an absolute store
   path.** The editor should be whichever editor the home profile installs, not
   a second one from the store; Claude should not depend on the unit's PATH.
-- With no terminal configured at all the entries are never shown rather than
-  shown broken.
+- **On the Strata frontend, Troubleshoot starts a hosted agent.** `strata agent
+  spawn --title "NixOS update failed: <op>" --name troubleshoot-<op>-<MMDD> --
+  <prompt>` (PATH-resolved, cwd = the checkout, because Strata's CLI has no cwd
+  flag), with the report inline in the prompt, because a hosted agent has no
+  `--add-dir`. If the spawn fails the terminal launcher runs, and with no
+  terminal the error notification shows. The tile's Claude row therefore needs
+  no terminal, only the report row does. The cost: the agent works in a new
+  worktree and branch that must be merged before the next check.
+- With no terminal configured at all the terminal entries are never shown
+  rather than shown broken.
 
 ## Icons
 
@@ -357,6 +674,15 @@ null by default so the icons package's own palette applies; `iconPackage` is
 the escape hatch, and it is the one that matters while the module is enabled:
 the unit always passes `--icon-dir`, so overriding `nixos-update-manager-icons`
 on `package` only changes the binary's standalone default.
+
+The home module also installs a **hidden desktop entry**,
+`applications/art.calebstew.NixOSUpdateManager.desktop` (`Name=NixOS Updates`,
+`NoDisplay=true`, `Exec=` the daemon, `Icon=` the absolute path of the 64px idle
+PNG, no `[Desktop Action]` groups), which is what the `desktop-entry` hint on
+every notification names, so a notification server can group them and offer
+per-app rules. It is generated in the module, not the package: the icon path is
+the icons package's, and putting that store path in the package would make a
+palette change recompile the crate. Users of the bare package get no entry.
 
 ## Documentation site
 

@@ -91,7 +91,8 @@
           docs = mkDocs pkgs;
 
           # The NixOS module evaluates, and the unit it renders keeps the
-          # settings an apply depends on. Driving it is a VM test's job.
+          # settings an apply depends on. The pipeline tests drive the
+          # scripts the unit runs; a real systemd and polkit are not run.
           nixos-module =
             let
               nixos = lib.nixosSystem {
