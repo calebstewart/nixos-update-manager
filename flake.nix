@@ -127,6 +127,52 @@
               cp ${rules} $out/nixos-update-apply.rules
             '';
 
+          # The Home-Manager module's Strata defaults, without a Strata (or a
+          # Home-Manager) input: the module is evaluated on its own, disabled,
+          # against no `programs.strata` at all and against a stub of the two
+          # options it reads. Disabled is enough, the defaults are options.
+          hm-module =
+            let
+              stubTerminal = pkgs.writeShellScriptBin "stub-terminal" "";
+              strataStub = enable: {
+                options.programs.strata = {
+                  enable = lib.mkOption { default = enable; };
+                  terminal.package = lib.mkOption { default = stubTerminal; };
+                };
+              };
+              eval =
+                extra:
+                (lib.evalModules {
+                  modules = [
+                    homeModule
+                    {
+                      config._module.args.pkgs = pkgs;
+                      # What the (disabled) config block would set, declared
+                      # so the module still evaluates without Home-Manager.
+                      options = lib.genAttrs [ "assertions" "home" "xdg" "systemd" ] (
+                        _: lib.mkOption { type = lib.types.anything; }
+                      );
+                    }
+                  ]
+                  ++ extra;
+                }).config.services.nixos-update-manager;
+              cases = {
+                absent = eval [ ];
+                off = eval [ (strataStub false) ];
+                on = eval [ (strataStub true) ];
+              };
+              ok =
+                cases.absent.frontend == "tray"
+                && cases.absent.terminal == null
+                && cases.off.frontend == "tray"
+                && cases.off.terminal == null
+                && cases.on.frontend == "strata"
+                && cases.on.terminal == stubTerminal
+                && cases.on.terminalArgs == [ "-e" ];
+            in
+            assert lib.assertMsg ok "hm-module: the Strata defaults do not follow programs.strata.enable";
+            pkgs.runCommand "nixos-update-manager-hm-module" { } "touch $out";
+
           # treefmt --ci fails on any file its formatters would change, so
           # `nix flake check` catches what `nix fmt` would have fixed. The tree
           # root is explicit: there is no git checkout in the sandbox, and

@@ -44,8 +44,8 @@ services.nixos-update-manager = {
 | `checkInterval` | null or span | `null` | Check on this interval unasked (`"30m"`, `"6h"`, `"1h30m"`, `"1d"`). Null means only from the tray. |
 | `autoBuild` | bool | `false` | Build as soon as a scheduled check finds an update. Applying is never automatic. |
 | `quietInputs` | list of string | `[ ]` | Inputs whose movement alone a scheduled check does not notify about. Still updated and built. |
-| `frontend` | `"tray"` or `"strata"` | `"tray"` | A tray item, or a tile in Strata's overlay. See [Strata](#strata). |
-| `terminal` | null or package | `null` | Terminal the troubleshooting entries open in. Null falls back to `$TERMINAL`; with neither, those entries are not offered. |
+| `frontend` | `"tray"` or `"strata"` | `"strata"` with `programs.strata.enable`, else `"tray"` | A tray item, or a tile in Strata's overlay. See [Strata](#strata). |
+| `terminal` | null or package | Strata's `terminal.package` with `programs.strata.enable`, else `null` | Terminal the troubleshooting entries open in. Null falls back to `$TERMINAL`; with neither, those entries are not offered. |
 | `terminalArgs` | list of string | `[ "-e" ]` | Arguments that make `terminal` run a command. `[ ]` for a terminal that takes it positionally. |
 | `editor` | null or string | `null` | Editor for the failure report, resolved from `PATH`. Null falls back to `$EDITOR`, then `nvim`. |
 | `claudePackage` | null or package | `null` | Claude Code for "Troubleshoot with Claude", passed by absolute path. Null resolves `claude` from `PATH`. |
@@ -228,11 +228,20 @@ for the limits themselves.
 ## Strata
 
 On [Strata](https://github.com/calebstewart/strata) the daemon can be a tile in
-the overlay instead of a tray item:
+the overlay instead of a tray item. When the same Home-Manager configuration
+sets `programs.strata.enable`, that is the default, and so is Strata's own
+terminal (`programs.strata.terminal.package`) for the troubleshooting entries;
+set `frontend = "tray"` or `terminal` to override either. Otherwise, choose the
+tile by hand:
 
 ```nix
 services.nixos-update-manager.frontend = "strata";
+```
 
+Either way, the module leaves `programs.strata.overlay.tiles` alone, since any
+list you write would replace one it set. Name the tile there yourself:
+
+```nix
 programs.strata.overlay.tiles = [
   "network"
   "external:art.calebstew.NixOSUpdateManager/updates"
