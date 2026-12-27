@@ -485,7 +485,13 @@ item with one `menu` tile in Strata's overlay (`src/strata.rs`),
 `art.calebstew.NixOSUpdateManager/updates`. The daemon owns that bus name
 because Strata checks a non-Flatpak app id against the caller's owned names.
 The worker sees only `Ui`; `Config.frontend.is_strata()` is how a module words
-things differently. The default is `tray`.
+things differently. The default is `tray`, except that the home module defaults
+`frontend` to `strata` and `terminal` to `programs.strata.terminal.package`
+when the same configuration sets `programs.strata.enable`. It reads those with
+`or`, so neither flake imports or requires the other (`checks.hm-module`
+evaluates it against a stub of the two options). It never names the tile in
+`programs.strata.overlay.tiles`: a list the user writes would replace it, and
+pre-approving the tile is theirs to decide.
 
 Things that are the way they are on purpose:
 

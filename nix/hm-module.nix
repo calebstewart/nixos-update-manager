@@ -31,6 +31,12 @@ let
     };
 
   iconOverrides = lib.filterAttrs (_: v: v != null) cfg.icons;
+
+  # Strata's own Home-Manager module, read without importing or requiring it:
+  # with Strata enabled in the same configuration, the tile and Strata's
+  # terminal are the natural defaults. `or` covers a configuration that does
+  # not declare `programs.strata` at all.
+  strataOn = config.programs.strata.enable or false;
 in
 {
   options.services.nixos-update-manager = {
@@ -145,15 +151,16 @@ in
         "tray"
         "strata"
       ];
-      default = "tray";
-      defaultText = "\"tray\"";
+      default = if strataOn then "strata" else "tray";
+      defaultText = "`\"strata\"` when `programs.strata.enable`, `\"tray\"` otherwise";
       description = ''
         Where the daemon shows itself. `"tray"` is a StatusNotifierItem with
         a contextual menu. `"strata"` is one tile in Strata's overlay instead,
         `external:art.calebstew.NixOSUpdateManager/updates`; name it in
         `programs.strata.overlay.tiles` to place it and approve it without
         asking. If the tile is denied, or Strata is not running, the tray
-        item stands in until the tile is approved.
+        item stands in until the tile is approved. Defaults to `"strata"`
+        when the same configuration enables `programs.strata`.
       '';
     };
 
@@ -163,12 +170,15 @@ in
     # what it opens it with.
     terminal = lib.mkOption {
       type = lib.types.nullOr lib.types.package;
-      default = null;
+      default = if strataOn then config.programs.strata.terminal.package else null;
+      defaultText = "`programs.strata.terminal.package` when `programs.strata.enable`, null otherwise";
       example = lib.literalExpression "pkgs.alacritty";
       description = ''
         Terminal emulator the troubleshooting entries open in. With none, the
         daemon falls back to `$TERMINAL`, and without that the entries are not
-        offered at all rather than offered broken.
+        offered at all rather than offered broken. Strata's terminal runs a
+        command as `<exe> -e <command>`, which the default
+        {option}`terminalArgs` matches.
       '';
     };
 
