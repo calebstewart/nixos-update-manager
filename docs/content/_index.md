@@ -71,12 +71,18 @@ re-check that finds nothing new all leave it where it was.
 - **A review dialog** listing the flake inputs that moved and every package's
   `old → new` version: before the build, the installed-package changes and the
   build plan; after it, the full closure diff and the four apply modes.
-- **A blocked state.** Any uncommitted or untracked change in the checkout
-  blocks checks, builds and applies, with an icon of its own, until you commit.
-  The daemon never stashes: it builds from what is committed on `main`, so
-  uncommitted work would be invisible to the build and then fought over when the
-  lock bump is merged back. It re-polls every 30 seconds, so the tray clears
-  itself once you commit.
+- **A baseline check.** Checks and builds read only what is committed on
+  `main`, so uncommitted work never holds them up. Each check also evaluates
+  what `main` builds *without* the lock bump and compares it with the running
+  system and home profile: when they differ — a rollback, a commit you never
+  switched to, a system built from uncommitted work — the tray and the
+  notification say the update also carries or reverts other changes.
+- **A blocked state, for the one unsafe apply.** An apply is refused, with an
+  icon of its own, when `flake.lock` is modified in the checkout, or when the
+  checkout has uncommitted changes *and* the running system is not what `main`
+  builds — the changes may be what is running, and applying would replace them.
+  The daemon never stashes. It re-polls every 30 seconds, so the tray clears
+  itself once you commit or discard them.
 - **Failure reports.** A failed check, build or apply grows two entries on the
   menu and the error notification: *Open failure report* and *Troubleshoot with
   Claude*. Both write the same Markdown — `git status`, the branch revisions,

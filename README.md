@@ -62,9 +62,13 @@ finds nothing new, or a reboot leaves it where it was.
 - A review dialog listing the flake inputs that moved and every package's
   `old → new` version, before the build (installed packages and the plan) and
   after it (the full closure diff).
-- A **Blocked** state: any uncommitted or untracked change in the checkout
-  blocks checks, builds and applies, with its own icon, until you commit. The
-  daemon never stashes.
+- A baseline check: checks and builds read only committed `main`, so
+  uncommitted work never holds them up. Each check compares what `main` builds
+  without the lock bump with what is running, and says so when the update also
+  carries or reverts other changes (a rollback, an unswitched commit).
+- A **Blocked** state, with its own icon, for the one unsafe apply: a modified
+  `flake.lock`, or uncommitted changes while the running system is not what
+  `main` builds. The daemon never stashes.
 - Failure reports: a failed check, build or apply adds "Open failure report"
   and "Troubleshoot with Claude" to the menu and the error notification. Both
   write the same Markdown report (git status, branch revisions, the daemon's
@@ -188,11 +192,14 @@ reports that some unit is failed. The home half runs in a transient
 new home generation nearly always restarts the daemon's own service part-way
 through activation.
 
-**Blocked** means `git status --porcelain --untracked-files=all` printed
-something. The worktree builds from committed `main`, so uncommitted work would
-be invisible to the build and then fought over when the lock bump is merged
-back. The daemon re-polls every 30 seconds, so the tray clears itself once you
-commit.
+**Blocked** means an apply was refused. Check and build read only committed
+`main` through the worktree, so they never block. An apply is refused when
+`flake.lock` is modified in the checkout, or when `git status --porcelain
+--untracked-files=all` prints anything while the running system or home
+profile differs from what `main` builds at its own lock (or could not be
+compared): that uncommitted work may be what is running, and the update would
+replace it. The daemon re-polls every 30 seconds, so the tray clears itself
+once you commit or discard the changes.
 
 ## Icons
 

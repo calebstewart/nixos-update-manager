@@ -433,11 +433,12 @@ impl Notifier {
         self.status.close();
     }
 
-    /// The checkout has local changes. Nobody takes this one down: the tray
-    /// keeps saying so for as long as it is true, and it is only shown on the
-    /// transition, so it expires like `info` under its own icon.
+    /// An apply was refused: the checkout's local changes may be what is
+    /// running. Nobody takes this one down: the tray keeps saying so for as
+    /// long as it is true, and it is only shown on the transition, so it
+    /// expires like `info` under its own icon.
     pub fn blocked(&self, reason: &str) {
-        let mut n = Self::base(&self.icons, Icon::Blocked, "Update blocked", reason);
+        let mut n = Self::base(&self.icons, Icon::Blocked, "Apply blocked", reason);
         n.timeout(Timeout::Milliseconds(BLOCKED_TIMEOUT));
         self.server.run(move || show_once(&n));
     }
@@ -550,7 +551,7 @@ impl Notifier {
     /// [`Gate`] until a server is on the bus.
     pub fn updates_available(&self, pending: &PendingUpdate) {
         let built = pending.built();
-        let (summary, body, action_label) = if built {
+        let (summary, mut body, action_label) = if built {
             (
                 "Update ready to apply",
                 format!(
@@ -571,6 +572,9 @@ impl Notifier {
                 "Build",
             )
         };
+        if let Some(note) = pending.baseline_note() {
+            body = format!("{body}\n{note}");
+        }
 
         let tx = self.tx.clone();
         let icons = self.icons.clone();
@@ -850,6 +854,7 @@ mod tests {
             inputs: Vec::new(),
             roots: Vec::new(),
             plan: None,
+            baseline: None,
         }
     }
 

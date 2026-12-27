@@ -60,11 +60,26 @@ checkout on `branch` under `~/.cache/nixos-update-manager/worktree`, runs
 lock bump is fast-forwarded from `branch` into `mainBranch` (`main` unless you set it), leaving the checkout as
 if you had updated and committed it yourself.
 
-The consequence is the blocked state: any output from
-`git status --porcelain --untracked-files=all` in your checkout blocks checks,
-builds and applies, because the build would not see that work and the merge
-back would fight it. The daemon says so once, re-polls every 30 seconds, and
-clears itself when you commit.
+Checks and builds therefore never wait for a clean checkout: uncommitted work
+is simply not in the update. The risk is narrower, and it is at apply time. If
+the running system was not built from committed `main`, applying an update
+built from `main` would replace it. So every check also evaluates what `main`
+builds at its *own* lock and compares that with `/run/current-system` and the
+home profile. When they match, the update is exactly the lock bump. When they
+differ, the tray and the notification say the update also carries or reverts
+other changes. That happens after a rollback, after a commit you never switched
+to, and after a switch built from uncommitted work.
+
+An apply is refused, in the blocked state, in two cases:
+
+- `flake.lock` itself is modified in the checkout, since the merge back would
+  go over it.
+- `git status --porcelain --untracked-files=all` prints anything *and* the
+  running system is not what `main` builds, or could not be compared. The
+  uncommitted work may be what is running.
+
+The daemon says so once, re-polls every 30 seconds, and clears itself when you
+commit or discard the changes.
 
 ## Checking on a schedule
 
@@ -80,7 +95,7 @@ reasonable.
 
 The scheduler lives inside the daemon rather than in a systemd timer, because
 it has to know daemon state: it never starts a check during a build or an
-apply, or while the checkout is blocked, and a manual check resets the clock.
+apply, or while an apply is refused, and a manual check resets the clock.
 A scheduled check that finds nothing new is silent — the same `main` revision
 with the same `flake.lock` is the same update, so it notifies only on something
 genuinely new.

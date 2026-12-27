@@ -9,8 +9,29 @@ use serde::{Deserialize, Serialize};
 pub use nixos_update_manager::Summary;
 
 use nixos_update_manager::{
-    human_bytes, ApplyMode, BuildPlan, InputChange, PackageChange, ReviewRequest, PROTOCOL_VERSION,
+    human_bytes, ApplyMode, BuildPlan, InputChange, PackageChange, ReviewRequest, Scope,
+    PROTOCOL_VERSION,
 };
+
+/// What committed `main` builds at its own, un-bumped lock: the update minus
+/// the lock bump. Comparing it with what is running says whether applying the
+/// update is *only* the bump, or also carries -- or reverts -- other changes:
+/// a rollback, a commit that was never switched to, or a system built from
+/// uncommitted work.
+///
+/// Daemon-only. It is persisted with the update but never crosses the pipe to
+/// the review dialog, whose wire format it does not touch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Baseline {
+    /// The system toplevel's out path.
+    pub system: String,
+    /// The home `activationPackage`'s out path.
+    pub home: String,
+    /// The halves the running system did not match when last compared. Empty
+    /// when the update is exactly the lock bump.
+    #[serde(default)]
+    pub differs: Vec<Scope>,
+}
 
 /// Everything known about a checked update, persisted to state.json so the
 /// "updates available" state survives a daemon or session restart.
@@ -50,6 +71,12 @@ pub struct PendingUpdate {
     /// What the build will fetch and build, from the dry run at check time.
     #[serde(default)]
     pub plan: Option<BuildPlan>,
+    /// What `main` builds without the bump, from evaluation at check time.
+    /// `None` when that evaluation failed, or the update was recorded by a
+    /// daemon that did not compare: unknown, which an apply from a dirty
+    /// checkout treats as differing.
+    #[serde(default)]
+    pub baseline: Option<Baseline>,
 }
 
 impl PendingUpdate {
@@ -78,11 +105,41 @@ impl PendingUpdate {
 
     /// The menu's one-line status.
     pub fn status_line(&self) -> String {
-        if self.built() {
-            self.summary.short()
-        } else {
-            format!("{} \u{00b7} not built", self.summary.short())
+        let mut line = self.summary.short();
+        if self.baseline_differs() {
+            line.push_str(" \u{00b7} includes other changes");
         }
+        if !self.built() {
+            line.push_str(" \u{00b7} not built");
+        }
+        line
+    }
+
+    /// Whether the running system was found not to be what `main` builds, so
+    /// that applying does more than the lock bump.
+    pub fn baseline_differs(&self) -> bool {
+        self.baseline
+            .as_ref()
+            .is_some_and(|b| !b.differs.is_empty())
+    }
+
+    /// The sentence the tooltip and the notification carry when the baseline
+    /// differs; `None` when the update is exactly the lock bump, or unknown.
+    pub fn baseline_note(&self) -> Option<String> {
+        let differs = &self.baseline.as_ref()?.differs;
+        let what = match (
+            differs.contains(&Scope::System),
+            differs.contains(&Scope::Home),
+        ) {
+            (true, true) => "The running system and home configuration were",
+            (true, false) => "The running system was",
+            (false, true) => "The running home configuration was",
+            (false, false) => return None,
+        };
+        Some(format!(
+            "{what} not built from the committed configuration: applying also carries \
+             or reverts changes beyond the lock bump."
+        ))
     }
 }
 
@@ -151,6 +208,11 @@ impl Progress {
     }
 }
 
+// `UpdatesAvailable` carries a whole `PendingUpdate` and the rest next to
+// nothing. A state is set a handful of times per operation, so the size
+// difference costs nothing worth boxing for -- the same call as the worker's
+// outcome enums.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum State {
     Idle,
@@ -164,8 +226,11 @@ pub enum State {
     Error {
         message: String,
     },
-    /// Uncommitted changes in the flake checkout. Not an error: nothing failed,
-    /// and it clears itself once they are committed or discarded.
+    /// An apply was refused: `flake.lock` is modified, or the checkout has
+    /// uncommitted changes and the running system is not what `main` builds,
+    /// so the changes may be live. Check and build never block. Not an error:
+    /// nothing failed, and it clears itself once the changes are committed or
+    /// discarded.
     Blocked {
         reason: String,
     },
@@ -226,6 +291,57 @@ mod tests {
         assert!(pending.built());
         assert_eq!(pending.lock_hash, "");
         assert!(pending.plan.is_none());
+        assert!(pending.baseline.is_none());
+    }
+
+    fn with_baseline(differs: Vec<Scope>) -> PendingUpdate {
+        PendingUpdate {
+            summary: Summary {
+                total: Counts::default(),
+                system: Counts::default(),
+                home: Counts::default(),
+            },
+            system_path: None,
+            home_path: None,
+            main_rev: "deadbeef".into(),
+            lock_hash: "cafe".into(),
+            packages: Vec::new(),
+            inputs: Vec::new(),
+            roots: Vec::new(),
+            plan: None,
+            baseline: Some(Baseline {
+                system: "/nix/store/aaa".into(),
+                home: "/nix/store/bbb".into(),
+                differs,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_matching_baseline_says_nothing() {
+        let pending = with_baseline(Vec::new());
+        assert_eq!(
+            pending.status_line(),
+            "Lock updated, no package changes \u{00b7} not built"
+        );
+        assert_eq!(pending.baseline_note(), None);
+    }
+
+    #[test]
+    fn a_differing_baseline_shows_in_the_status_and_names_the_half() {
+        let pending = with_baseline(vec![Scope::System, Scope::Home]);
+        assert_eq!(
+            pending.status_line(),
+            "Lock updated, no package changes \u{00b7} includes other changes \u{00b7} not built"
+        );
+        assert!(pending
+            .baseline_note()
+            .unwrap()
+            .starts_with("The running system and home configuration were not built"));
+        assert!(with_baseline(vec![Scope::Home])
+            .baseline_note()
+            .unwrap()
+            .starts_with("The running home configuration was"));
     }
 
     #[test]
@@ -260,6 +376,7 @@ mod tests {
             inputs: Vec::new(),
             roots: Vec::new(),
             plan: None,
+            baseline: None,
         };
         let request = pending.review_request("host");
         assert_eq!(request.version, PROTOCOL_VERSION);

@@ -19,7 +19,7 @@ use crate::config::Config;
 use crate::icons::Icon;
 use crate::notify::{Notify, ProgressDisplay};
 use crate::review::Reviewer;
-use crate::state::{self, PendingUpdate, Progress, State, Summary};
+use crate::state::{self, Baseline, PendingUpdate, Progress, State, Summary};
 use crate::troubleshoot::{self, Action, ErrorReport, Operation};
 use crate::ui::Ui;
 use crate::ApplyMode;
@@ -218,8 +218,8 @@ const RATE_LIMIT_BODY: &str = "GitHub's API rate limit was reached while updatin
     inputs. A GitHub token in nix's access-tokens setting raises it.";
 
 /// The worker loop's timers: the periodic check, if one is configured, and
-/// the re-poll of a blocked checkout so the tray clears itself after a
-/// commit. Plain arithmetic over `Instant`s, so it can be tested.
+/// the re-poll of a refused apply so the tray clears itself once the checkout
+/// is fixed. Plain arithmetic over `Instant`s, so it can be tested.
 ///
 /// Kept in the daemon rather than in a systemd timer on purpose. The schedule
 /// has to know the daemon's state -- never during a build or apply, not while
@@ -369,13 +369,75 @@ impl Worker {
         }
     }
 
-    fn blocked(&self) -> Result<Option<String>> {
+    /// Why applying `p` would be refused, or `None` when it may go ahead.
+    ///
+    /// Check and build never ask: they read only committed `main`, through
+    /// the worktree. Only an apply can do harm, by replacing live work with a
+    /// system built from `main` -- see [`apply_refusal`].
+    fn apply_refusal(&self, p: &PendingUpdate) -> Result<Option<String>> {
+        let lock_dirty = git::path_dirty(&self.cfg.flake, "flake.lock")?;
         let porcelain = git::status_porcelain(&self.cfg.flake)?;
-        Ok(git::blocked_reason(&porcelain, &self.cfg.flake))
+        Ok(apply_refusal(
+            &self.cfg.flake,
+            &self.cfg.main_branch,
+            lock_dirty,
+            git::changes_summary(&porcelain).as_deref(),
+            self.drift(p),
+        ))
     }
 
-    /// Notified on the transition only: a Check click while blocked re-polls
-    /// without nagging, and so does the timer.
+    /// How what is running now relates to `p`'s baseline. A half counts as
+    /// matching when it runs the baseline, or the update's own build (that
+    /// part of it is already applied), or -- home only -- when there is no
+    /// home profile to compare with at all.
+    fn drift(&self, p: &PendingUpdate) -> Drift {
+        match &p.baseline {
+            None => Drift::Unknown,
+            Some(baseline) if self.baseline_differs(baseline, p).is_empty() => Drift::Matches,
+            Some(_) => Drift::Differs,
+        }
+    }
+
+    fn baseline_differs(&self, baseline: &Baseline, p: &PendingUpdate) -> Vec<Scope> {
+        let runs = |running: Option<PathBuf>, base: &str, built: &Option<String>| {
+            running.is_some_and(|running| {
+                running == Path::new(base)
+                    || built.as_deref().is_some_and(|b| running == Path::new(b))
+            })
+        };
+        let mut differs = Vec::new();
+        if !runs(
+            std::fs::canonicalize(current_system()).ok(),
+            &baseline.system,
+            &p.system_path,
+        ) {
+            differs.push(Scope::System);
+        }
+        if let Some(profile) = self.cfg.home_profile() {
+            if !runs(
+                std::fs::canonicalize(profile).ok(),
+                &baseline.home,
+                &p.home_path,
+            ) {
+                differs.push(Scope::Home);
+            }
+        }
+        differs
+    }
+
+    /// Compare `p`'s baseline with what is running now, which can change
+    /// under an update without `main` moving: a rollback, or a switch by hand.
+    fn compare_baseline(&self, mut p: PendingUpdate) -> PendingUpdate {
+        if let Some(baseline) = &p.baseline {
+            let differs = self.baseline_differs(baseline, &p);
+            if let Some(baseline) = &mut p.baseline {
+                baseline.differs = differs;
+            }
+        }
+        p
+    }
+
+    /// Notified on the transition only: the timer re-polls without nagging.
     fn enter_blocked(&mut self, reason: String) {
         let already = matches!(self.state, State::Blocked { .. });
         if !already {
@@ -385,28 +447,41 @@ impl Worker {
         self.schedule.arm_blocked_poll(Instant::now());
     }
 
-    /// Re-inspect the checkout. True when it is (still) blocked, in which case
-    /// the state has been set and the caller has nothing more to do. Leaving
-    /// the blocked state goes through [`Worker::restore`], which puts the
+    /// Leave the blocked state through [`Worker::restore`], which puts the
     /// persisted pending update back if it is still valid.
+    fn leave_blocked(&mut self) {
+        self.schedule.clear_blocked_poll();
+        self.set_state(State::Idle);
+        self.restore();
+    }
+
+    /// Re-inspect a refused apply. True when it is still refused, in which
+    /// case the state has been set and the caller has nothing more to do;
+    /// false when the daemon is not, or no longer, blocked.
     fn refresh_blocked(&mut self) -> bool {
-        match self.blocked() {
+        if !matches!(self.state, State::Blocked { .. }) {
+            return false;
+        }
+        // Blocked holds no update of its own; the persisted one is what the
+        // refused apply was for.
+        let refusal = match state::load_pending(&self.cfg.state_file()) {
+            Some(p) => self.apply_refusal(&p),
+            None => Ok(None),
+        };
+        match refusal {
             Ok(Some(reason)) => {
                 self.enter_blocked(reason);
                 true
             }
             Ok(None) => {
-                if matches!(self.state, State::Blocked { .. }) {
-                    self.schedule.clear_blocked_poll();
-                    self.set_state(State::Idle);
-                    self.restore();
-                }
+                self.leave_blocked();
                 false
             }
             Err(err) => {
                 // Not blocked for want of an answer; whatever is wrong with
                 // git will surface from the operation itself.
                 log::warn!("could not inspect the checkout: {err:#}");
+                self.leave_blocked();
                 false
             }
         }
@@ -465,19 +540,10 @@ impl Worker {
 
     /// Restore "updates available" from state.json after a restart, but only
     /// if the recorded update still matches reality.
+    ///
+    /// A dirty checkout has no say here: validation looks only at `main`, the
+    /// worktree and the out-links, none of which uncommitted work touches.
     pub fn restore(&mut self) {
-        // Before the state file is even read: the validation below discards
-        // it on failure, and a dirty checkout is no reason to lose a pending
-        // update. It waits, blocked, until the checkout is clean.
-        match self.blocked() {
-            Ok(Some(reason)) => {
-                self.enter_blocked(reason);
-                return;
-            }
-            Ok(None) => {}
-            Err(err) => log::warn!("could not inspect the checkout: {err:#}"),
-        }
-
         let state_file = self.cfg.state_file();
         let Some(pending) = state::load_pending(&state_file) else {
             return;
@@ -489,6 +555,7 @@ impl Worker {
         match persisted {
             Persisted::Pending => {
                 log::info!("restored pending update from {}", state_file.display());
+                let pending = self.compare_baseline(pending);
                 self.set_state(State::UpdatesAvailable(pending));
             }
             // The apply finished, but the daemon running it was stopped by
@@ -555,10 +622,10 @@ impl Worker {
         if self.busy() {
             return;
         }
-        let now = Instant::now();
-        if self.refresh_blocked() {
-            self.schedule.arm_check(now);
-            return;
+        // A check never blocks. One asked for while an apply is refused
+        // starts from the update that apply was for.
+        if matches!(self.state, State::Blocked { .. }) {
+            self.leave_blocked();
         }
         let manual = trigger == Trigger::Manual;
         let previous = match &self.state {
@@ -603,6 +670,9 @@ impl Worker {
                 self.set_last_error(None);
                 match previous {
                     Some(pending) => {
+                        // The same update, but what is running may have
+                        // moved under it since.
+                        let pending = self.compare_baseline(pending);
                         if manual {
                             self.notifier.info(
                                 "No new changes",
@@ -780,6 +850,10 @@ impl Worker {
         // always the complete main→new diff even on a re-check.
         let inputs = inputs::parse(&update_log);
 
+        // Also past it, for the same reason: two more toplevel evaluations
+        // are not worth spending on a check that found nothing.
+        let baseline = self.eval_baseline(&worktree, &lock_hash)?;
+
         let new_system = nix::eval_roots(&self.cfg.system_roots_installable())?;
         let new_home = nix::eval_roots(&self.cfg.home_roots_installable())?;
         let system_roots = roots::diff(&old_system, &new_system, Scope::System);
@@ -806,17 +880,51 @@ impl Worker {
             }
         }
 
-        Ok(CheckOutcome::Updates(PendingUpdate {
-            summary,
-            system_path: None,
-            home_path: None,
-            main_rev,
-            lock_hash,
-            packages: Vec::new(),
-            inputs,
-            roots: all_roots,
-            plan: Some(plan),
-        }))
+        Ok(CheckOutcome::Updates(self.compare_baseline(
+            PendingUpdate {
+                summary,
+                system_path: None,
+                home_path: None,
+                main_rev,
+                lock_hash,
+                packages: Vec::new(),
+                inputs,
+                roots: all_roots,
+                plan: Some(plan),
+                baseline,
+            },
+        )))
+    }
+
+    /// Evaluate what `main` builds at its own lock, with the bumped lock put
+    /// aside for the duration and then restored byte for byte.
+    ///
+    /// Decoration as far as the check is concerned: a baseline that will not
+    /// evaluate is logged and recorded as unknown, which only matters to an
+    /// apply from a dirty checkout. Failing to put the bumped lock back is an
+    /// error, though -- the worktree would no longer hold the update.
+    fn eval_baseline(&self, worktree: &Path, lock_hash: &str) -> Result<Option<Baseline>> {
+        let lock = worktree.join("flake.lock");
+        let bumped = std::fs::read(&lock).context("reading the updated flake.lock")?;
+        git::git(worktree, &["checkout", "--", "flake.lock"])?;
+        let baseline = nix::eval_out_path(&self.cfg.system_installable()).and_then(|system| {
+            Ok(Baseline {
+                system,
+                home: nix::eval_out_path(&self.cfg.home_installable())?,
+                differs: Vec::new(),
+            })
+        });
+        std::fs::write(&lock, bumped).context("restoring the updated flake.lock")?;
+        if git::hash_object(worktree, "flake.lock")? != lock_hash {
+            bail!("the updated flake.lock did not survive the baseline evaluation");
+        }
+        match baseline {
+            Ok(baseline) => Ok(Some(baseline)),
+            Err(err) => {
+                log::warn!("could not evaluate the baseline: {err:#}");
+                Ok(None)
+            }
+        }
     }
 
     /// Build the pending update: download and build both closures, with
@@ -829,7 +937,9 @@ impl Worker {
     /// update is not offered by notification, only by the tray. Failures
     /// still notify.
     fn run_build(&mut self, trigger: Trigger, announce: bool) {
-        if self.busy() || self.refresh_blocked() {
+        // Never blocked: the build reads only committed `main`, through the
+        // worktree, whatever state the checkout is in.
+        if self.busy() {
             return;
         }
         let pending = match &self.state {
@@ -989,7 +1099,7 @@ impl Worker {
             .chain(flatten(&home_diff, Scope::Home))
             .collect();
 
-        Ok(BuildOutcome::Built(PendingUpdate {
+        Ok(BuildOutcome::Built(self.compare_baseline(PendingUpdate {
             summary,
             system_path: Some(system_path.display().to_string()),
             home_path: Some(home_path.display().to_string()),
@@ -999,10 +1109,13 @@ impl Worker {
             inputs: p.inputs.clone(),
             roots: p.roots.clone(),
             plan: Some(plan),
-        }))
+            baseline: p.baseline.clone(),
+        })))
     }
 
     pub fn apply(&mut self, mode: ApplyMode) {
+        // A stale "Apply now" can arrive while an earlier apply is refused;
+        // it goes ahead only if the refusal no longer holds.
         if self.busy() || self.refresh_blocked() {
             return;
         }
@@ -1017,6 +1130,17 @@ impl Worker {
                 return;
             }
         };
+        match self.apply_refusal(&pending) {
+            Ok(Some(reason)) => {
+                log::info!("apply refused: {reason}");
+                self.enter_blocked(reason);
+                return;
+            }
+            Ok(None) => {}
+            // Not refused for want of an answer; whatever is wrong with git
+            // will surface from the merge, which checks flake.lock again.
+            Err(err) => log::warn!("could not inspect the checkout: {err:#}"),
+        }
         // Same as `build`: the "Apply now" button is being acted on.
         self.notifier.clear_pending();
         self.set_state(State::Applying);
@@ -1346,6 +1470,55 @@ fn worktree_has_update_lock(flake: &Path, worktree: &Path, p: &PendingUpdate) ->
     is_update_lock(&actual, &p.lock_hash, || {
         git::blob_at(flake, &p.main_rev, "flake.lock")
     })
+}
+
+/// How what is running relates to an update's [`Baseline`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Drift {
+    /// It runs what `main` builds: the update is exactly the lock bump.
+    Matches,
+    /// It does not: a rollback, an unswitched commit, or a build from
+    /// uncommitted work. The update carries or reverts more than the bump.
+    Differs,
+    /// The baseline could not be evaluated, or predates this check.
+    Unknown,
+}
+
+/// Why an apply must be refused, or `None` when it may go ahead.
+///
+/// Uncommitted work is only a hazard when it may be what is running. If the
+/// system runs exactly what `main` builds, the dirty files are not live, and
+/// the update -- `main` plus the bump -- leaves them where they are. If it does
+/// not, the running system may well have been built from them, and applying
+/// would silently replace that live work with committed `main`. A modified
+/// `flake.lock` is refused either way: the merge back fast-forwards over it.
+/// An unknown baseline is treated as differing; refusing is the safe side.
+fn apply_refusal(
+    flake: &Path,
+    main: &str,
+    lock_dirty: bool,
+    changes: Option<&str>,
+    drift: Drift,
+) -> Option<String> {
+    let flake = flake.display();
+    if lock_dirty {
+        return Some(format!(
+            "flake.lock has uncommitted changes in {flake}, and applying would merge the \
+             checked lock over them. Commit or discard them first."
+        ));
+    }
+    let changes = changes?;
+    let running = match drift {
+        Drift::Matches => return None,
+        Drift::Differs => format!("The running system was not built from committed {main}"),
+        Drift::Unknown => {
+            format!("The running system could not be compared with committed {main}")
+        }
+    };
+    Some(format!(
+        "{running}, and {flake} has uncommitted changes ({changes}). Applying would replace \
+         whatever is running with {main} plus the update. Commit or discard the changes first."
+    ))
 }
 
 /// Commit the update's lock on `branch` and fast-forward `main` to it.
@@ -1709,6 +1882,7 @@ mod tests {
             inputs,
             roots: Vec::new(),
             plan: None,
+            baseline: None,
         }
     }
 
@@ -1877,6 +2051,7 @@ mod tests {
             inputs: Vec::new(),
             roots: Vec::new(),
             plan: None,
+            baseline: None,
         };
         (repo, wt, p)
     }
@@ -2170,6 +2345,7 @@ mod tests {
             inputs: Vec::new(),
             roots: Vec::new(),
             plan: None,
+            baseline: None,
         };
         state::save_pending(&worker.cfg.state_file(), &p).unwrap();
         p
@@ -2186,34 +2362,54 @@ mod tests {
         }
     }
 
-    /// The seam itself: a dirty checkout reaches the frontend as a state and
-    /// the desktop as one notification, with no tray and no bus.
+    /// A dirty checkout used to hold a pending update back, blocked, at
+    /// startup. Validation never looks at the checkout's working tree, so the
+    /// update comes back as it was.
     #[test]
-    fn a_dirty_checkout_blocks_through_the_seam() {
-        let (mut worker, log, repo) = fake_worker("blocked");
+    fn a_dirty_checkout_does_not_block_a_restore() {
+        let (mut worker, log, repo) = fake_worker("dirty-restore");
+        leave_unbuilt_update(&worker);
         std::fs::write(repo.join("dirty.txt"), "x\n").unwrap();
 
         worker.restore();
 
-        let reason = format!("Local changes in {}: dirty.txt", repo.display());
-        assert_eq!(
-            take(&log),
-            vec![Seen::Blocked(reason), Seen::State("Blocked")]
-        );
+        assert_eq!(take(&log), vec![Seen::State("UpdatesAvailable")]);
     }
 
-    /// Guards against a wrong fix that notifies on every `set_state` of
-    /// Blocked: the notice is on the transition only.
+    fn refusal(lock_dirty: bool, changes: Option<&str>, drift: Drift) -> Option<String> {
+        apply_refusal(Path::new("/f"), "trunk", lock_dirty, changes, drift)
+    }
+
     #[test]
-    fn a_check_while_still_blocked_does_not_notify_again() {
-        let (mut worker, log, repo) = fake_worker("blocked-twice");
-        std::fs::write(repo.join("dirty.txt"), "x\n").unwrap();
-        worker.restore();
-        take(&log);
+    fn a_clean_checkout_never_refuses() {
+        for drift in [Drift::Matches, Drift::Differs, Drift::Unknown] {
+            assert_eq!(refusal(false, None, drift), None);
+        }
+    }
 
-        worker.check(Trigger::Manual);
+    #[test]
+    fn local_changes_refuse_only_when_the_baseline_is_not_what_runs() {
+        assert_eq!(refusal(false, Some("a.nix"), Drift::Matches), None);
+        assert_eq!(
+            refusal(false, Some("a.nix"), Drift::Differs).as_deref(),
+            Some(
+                "The running system was not built from committed trunk, and /f has uncommitted \
+                 changes (a.nix). Applying would replace whatever is running with trunk plus the \
+                 update. Commit or discard the changes first."
+            )
+        );
+        assert!(refusal(false, Some("a.nix"), Drift::Unknown)
+            .unwrap()
+            .starts_with("The running system could not be compared with committed trunk"));
+    }
 
-        assert_eq!(take(&log), vec![Seen::State("Blocked")]);
+    #[test]
+    fn a_modified_lock_always_refuses() {
+        for drift in [Drift::Matches, Drift::Differs, Drift::Unknown] {
+            assert!(refusal(true, Some("flake.lock"), drift)
+                .unwrap()
+                .starts_with("flake.lock has uncommitted changes in /f"));
+        }
     }
 
     #[test]
