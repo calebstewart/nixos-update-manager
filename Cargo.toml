@@ -25,6 +25,9 @@ path = "src/bin/review.rs"
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive", "env"] }
+# The Strata tile's connection. Already in the tree through ksni, and
+# blocking, which suits a thread of its own.
+dbus = "0.9"
 env_logger = "0.11"
 ksni = "0.2"
 libc = "0.2"

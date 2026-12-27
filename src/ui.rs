@@ -1,10 +1,11 @@
 //! What the worker pushes to a frontend.
 //!
 //! The worker never talks to the tray directly: it holds a `Box<dyn Ui>`, and
-//! `tray.rs`'s `ksni::Handle<UpdateTray>` is the one implementation the daemon
-//! ships. The seam exists so the state machine can run without a desktop --
-//! the tests drive `Worker` against a recording fake -- and so a second
-//! frontend has somewhere to plug in.
+//! the daemon ships two implementations, chosen by `--frontend`: `tray.rs`'s
+//! `ksni::Handle<UpdateTray>`, and `strata.rs`'s `StrataUi`, an overlay tile
+//! that brings the tray item up itself when the tile cannot be shown. The
+//! seam also lets the state machine run without a desktop -- the tests drive
+//! `Worker` against a recording fake.
 //!
 //! Every method is fire-and-forget and must not block: the worker calls these
 //! from the middle of a build, between reads of nix's log pipe. Throttling is

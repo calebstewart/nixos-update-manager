@@ -1228,6 +1228,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap 4.6.6",
+ "dbus",
  "env_logger",
  "gtk4",
  "ksni",

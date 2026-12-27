@@ -374,6 +374,7 @@ mod tests {
             remote: None,
             auto_push: false,
             quiet_inputs: Vec::new(),
+            frontend: crate::config::Frontend::Tray,
         }
     }
 
