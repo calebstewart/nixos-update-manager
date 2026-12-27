@@ -12,7 +12,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use nixos_update_manager::{BuildPlan, PackageChange, Scope};
+use nixos_update_manager::{BuildPlan, InputChange, PackageChange, Scope};
 
 use crate::cancel::{CancelReason, Canceller};
 use crate::config::Config;
@@ -623,17 +623,37 @@ impl Worker {
                 }
                 self.set_last_error(None);
                 let auto = !manual && self.cfg.auto_build;
+                // #9: a scheduled check that moved only quiet inputs (on top of
+                // what the pending update already announced) updates the tray
+                // and says nothing; a manual one always reports.
+                // Under autoBuild nothing is announced at check time, only when
+                // the build finishes; an unbuilt previous update (failed,
+                // quit or killed build) was therefore never offered, so it
+                // vouches for nothing.
+                let announced = previous
+                    .as_ref()
+                    .filter(|p| !self.cfg.auto_build || p.built());
+                let quiet =
+                    !manual && quiet_update(&self.cfg.quiet_inputs, &pending.inputs, announced);
                 // New by construction -- `Unchanged` caught the same update --
-                // so a scheduled check notifies too. Not under `autoBuild`,
-                // though: its one action is Build, and the build starts on the
-                // next line, so the offer would be answered before it was made.
-                // The progress notification is what the user sees instead.
-                if !auto {
+                // so a scheduled check notifies too, quiet updates aside. Not
+                // under `autoBuild`, though: its one action is Build, and the
+                // build starts below, so the offer would be answered before it
+                // was made. The progress notification is what the user sees
+                // instead.
+                if quiet {
+                    log::info!("scheduled check moved only quiet inputs; not notifying");
+                    // The superseded update's "Apply now" would act on an
+                    // unbuilt one. Under autoBuild, `build` withdraws it itself.
+                    if !auto && previous.as_ref().is_some_and(|p| p.built()) {
+                        self.notifier.clear_pending();
+                    }
+                } else if !auto {
                     self.notifier.updates_available(&pending);
                 }
                 self.set_state(State::UpdatesAvailable(pending));
                 if auto {
-                    self.build(Trigger::Scheduled);
+                    self.run_build(Trigger::Scheduled, !quiet);
                 }
             }
             Err(err) => {
@@ -801,6 +821,13 @@ impl Worker {
     /// Build the pending update: download and build both closures, with
     /// progress, then diff them against what is running.
     pub fn build(&mut self, trigger: Trigger) {
+        self.run_build(trigger, true);
+    }
+
+    /// `announce` false is a quiet update's unattended build (#9): the built
+    /// update is not offered by notification, only by the tray. Failures
+    /// still notify.
+    fn run_build(&mut self, trigger: Trigger, announce: bool) {
         if self.busy() || self.refresh_blocked() {
             return;
         }
@@ -834,7 +861,9 @@ impl Worker {
                     log::warn!("failed to persist state: {err:#}");
                 }
                 self.set_last_error(None);
-                self.notifier.updates_available(&built);
+                if announce {
+                    self.notifier.updates_available(&built);
+                }
                 self.set_state(State::UpdatesAvailable(built));
             }
             Ok(BuildOutcome::Cancelled(CancelReason::User)) => {
@@ -1419,6 +1448,38 @@ fn quiet_retry(trigger: Trigger, message: &str, streak: u32) -> bool {
     trigger == Trigger::Scheduled && rate_limited(message) && streak < QUIET_RATE_LIMITS
 }
 
+/// Is the input at attr path `name` the quiet input `quiet`, or one of its
+/// own inputs? On whole path segments: `my-dev` covers `my-dev/nixpkgs`
+/// but not `my-devtools`.
+fn under_quiet(name: &str, quiet: &str) -> bool {
+    name == quiet
+        || name
+            .strip_prefix(quiet)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Does a scheduled check's new update go unannounced (#9)? Only when a quiet
+/// input actually moved -- so an empty parse, or no quiet inputs at all,
+/// notifies exactly as before -- and every other entry is one the previous
+/// pending update already carried, identically. The list is always the whole
+/// main->new diff, so without that comparison an unapplied nixpkgs update
+/// would be announced again on every commit to a quiet input.
+fn quiet_update(
+    quiet: &[String],
+    inputs: &[InputChange],
+    previous: Option<&PendingUpdate>,
+) -> bool {
+    let is_quiet = |c: &InputChange| quiet.iter().any(|q| under_quiet(&c.name, q));
+    if !inputs.iter().any(is_quiet) {
+        return false;
+    }
+    let announced = previous.map_or(&[][..], |p| p.inputs.as_slice());
+    inputs
+        .iter()
+        .filter(|c| !is_quiet(c))
+        .all(|c| announced.contains(c))
+}
+
 /// A program or path outside the checkout that the build, apply and restore
 /// paths reach for, overridable from the environment the way nix itself is
 /// (`NIXOS_UPDATE_NIX`, in `nix.rs`). The overrides exist so the tests can
@@ -1605,6 +1666,79 @@ mod tests {
         assert!(!rate_limited(
             "error: attribute 'rate limit' missing, no HTTP involved"
         ));
+    }
+
+    fn change(name: &str, after: &str) -> InputChange {
+        InputChange {
+            name: name.into(),
+            kind: nixos_update_manager::InputKind::Updated,
+            before: Some("old".into()),
+            after: Some(after.into()),
+        }
+    }
+
+    fn announced(inputs: Vec<InputChange>) -> PendingUpdate {
+        PendingUpdate {
+            summary: Summary {
+                total: nixos_update_manager::Counts::default(),
+                system: nixos_update_manager::Counts::default(),
+                home: nixos_update_manager::Counts::default(),
+            },
+            system_path: None,
+            home_path: None,
+            main_rev: String::new(),
+            lock_hash: String::new(),
+            packages: Vec::new(),
+            inputs,
+            roots: Vec::new(),
+            plan: None,
+        }
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn nothing_is_quiet_without_quiet_inputs_or_a_parse() {
+        assert!(!quiet_update(&[], &[change("my-dev", "b")], None));
+        assert!(!quiet_update(&names(&["my-dev"]), &[], None));
+    }
+
+    #[test]
+    fn an_update_moving_only_quiet_inputs_is_quiet() {
+        let inputs = [change("my-dev", "b"), change("my-dev/nixpkgs", "c")];
+        assert!(quiet_update(&names(&["my-dev"]), &inputs, None));
+    }
+
+    #[test]
+    fn a_mixed_update_is_not_quiet() {
+        let inputs = [change("nixpkgs", "b"), change("my-dev", "x")];
+        assert!(!quiet_update(&names(&["my-dev"]), &inputs, None));
+    }
+
+    #[test]
+    fn a_quiet_name_matches_whole_path_segments() {
+        assert!(!quiet_update(
+            &names(&["my"]),
+            &[change("my-dev", "b")],
+            None
+        ));
+        assert!(!quiet_update(
+            &names(&["my-dev"]),
+            &[change("my-devtools", "b")],
+            None
+        ));
+    }
+
+    #[test]
+    fn quiet_movement_on_top_of_an_announced_update_is_quiet() {
+        let previous = announced(vec![change("nixpkgs", "b")]);
+        let quiet = names(&["my-dev"]);
+        let same = [change("nixpkgs", "b"), change("my-dev", "x")];
+        assert!(quiet_update(&quiet, &same, Some(&previous)));
+        let moved = [change("nixpkgs", "c"), change("my-dev", "x")];
+        assert!(!quiet_update(&quiet, &moved, Some(&previous)));
     }
 
     #[test]
@@ -1956,6 +2090,7 @@ mod tests {
             review_dialog: None,
             check_interval: None,
             auto_build: false,
+            quiet_inputs: Vec::new(),
         };
         std::fs::create_dir_all(&cfg.cache_dir).unwrap();
         let log = Log::default();

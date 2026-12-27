@@ -166,6 +166,23 @@ in
         is never automatic.
       '';
     };
+
+    quietInputs = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [
+        "my-dotfiles"
+        "my-overlay"
+      ];
+      description = ''
+        Flake inputs you develop yourself, which move many times a day. They
+        are still updated, checked and (with {option}`autoBuild`) built, and
+        the tray still shows the update, but a scheduled check whose only new
+        changes are these inputs (or their own inputs, `name/…`) sends no
+        notification. A check from the tray always reports. Only has an
+        effect together with {option}`checkInterval`.
+      '';
+    };
   };
 
   config = lib.mkIf (cfg.enable && pkgs.stdenv.hostPlatform.isLinux) {
@@ -223,6 +240,10 @@ in
             cfg.checkInterval
           ]
           ++ lib.optional cfg.autoBuild "--auto-build"
+          ++ lib.concatMap (name: [
+            "--quiet-input"
+            name
+          ]) cfg.quietInputs
         );
         Restart = "on-failure";
         RestartSec = 5;

@@ -122,6 +122,7 @@ services.nixos-update-manager = {
 
   checkInterval = "6h";
   autoBuild = true;
+  quietInputs = [ "my-dotfiles" ];
 
   terminal = pkgs.alacritty;
   terminalArgs = [ "-e" ];
@@ -144,6 +145,7 @@ services.nixos-update-manager = {
 | `branch` | `"nixos-update"` | Branch the update is built on. Fast-forwarded into `main` after a successful apply. |
 | `checkInterval` | `null` | Check on this interval without being asked (`"30m"`, `"6h"`, `"1h30m"`, `"1d"`). Null means only from the tray. |
 | `autoBuild` | `false` | Build as soon as a scheduled check finds an update. Applying is never automatic. |
+| `quietInputs` | `[ ]` | Inputs whose movement alone a scheduled check does not notify about. Still updated and built. |
 | `terminal` | `null` | Terminal the troubleshooting entries open in. Null falls back to `$TERMINAL`; with neither, the entries are not offered. |
 | `terminalArgs` | `[ "-e" ]` | Arguments that make the terminal run a command. Empty for one that takes it positionally. |
 | `editor` | `null` | Editor for the failure report, resolved from PATH. Null falls back to `$EDITOR`, then `nvim`. |
@@ -219,7 +221,7 @@ lists them.
 nixos-update-manager --flake ~/nixos [--branch nixos-update] [--host NAME] [--user NAME]
     [--icon-dir DIR] [--terminal CMD] [--terminal-arg ARG]... [--editor CMD]
     [--claude PATH] [--review-dialog PATH] [--check-interval SPAN] [--auto-build]
-    [--cache-dir DIR]
+    [--quiet-input NAME]... [--cache-dir DIR]
 ```
 
 ## Development
