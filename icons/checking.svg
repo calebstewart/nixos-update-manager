@@ -1,16 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"
-     color="#89b4fa" fill="none" stroke="currentColor" stroke-width="2"
-     stroke-linecap="round" stroke-linejoin="round">
+     color="#2563eb">
   <!--
-    Busy: the baseline becomes a segmented bar. Dashes rather than dots on
-    purpose. Dots keep roughly a quarter of the baseline's ink and the glyph
-    reads as unfinished; 4-on-2-off keeps most of it, so the weight matches the
-    settled states and the difference reads as motion. Two long dashes with a
-    gap in the middle would instead read as "broken"; a single central gap is instead
-    blocked.svg's signal.
-    applying.svg reuses this pattern.
+    Busy: the baseline becomes a segmented bar. Three butt-capped dashes
+    spanning exactly the solid baseline's round-capped extent (x 5.3-18.7),
+    so the silhouette matches the settled states and the difference reads as
+    motion. Two even gaps rather than one central one: a single central gap
+    is blocked.svg's signal. applying.svg reuses this pattern.
   -->
-  <path d="M12 3v10"/>
-  <path d="m7 10 5 5 5-5"/>
-  <path d="M4 18.5h16" stroke-dasharray="4 2" stroke-linecap="butt"/>
+  <rect x="1" y="1" width="22" height="22" rx="5.5" fill="currentColor"/>
+  <g fill="none" stroke="#ffffff" stroke-width="2.4"
+     stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 5.5v8"/>
+    <path d="m8 10.5 4 4 4-4"/>
+    <path d="M5.3 18h13.4" stroke-dasharray="3.2 1.9" stroke-linecap="butt"/>
+  </g>
 </svg>

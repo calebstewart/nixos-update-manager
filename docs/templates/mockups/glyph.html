@@ -1,6 +1,8 @@
 {#
   The mock-ups' art: icons/*.svg, path for path, in the icons package's
   default colours (nix/icons.nix). When the sources change, change these.
+  Status names are the application mark's tile in the state's colour with
+  the white glyph; everything else is a bare menu glyph.
 
   Every component under templates/mockups/ is spliced into the markdown
   *before* it is rendered, so a component must never emit a blank line (or a
@@ -9,33 +11,40 @@
   phase fails the build if that happens.
 #}
 {% component glyph(name, size=16, percent=0) -%}
-<svg class="glyph" viewBox="0 0 24 24" width="{{ size }}" height="{{ size }}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="color:
-  {%- if name == "idle" %}#9399b2
-  {%- elif name == "checking" %}#89b4fa
-  {%- elif name == "up-to-date" %}#a6e3a1
-  {%- elif name == "updates-available" %}#f9e2af
-  {%- elif name == "applying" %}#cba6f7
-  {%- elif name == "building" %}#94e2d5
-  {%- elif name == "error" %}#f38ba8
-  {%- elif name == "blocked" %}#fab387
-  {%- else %}#cdd6f4
-  {%- endif %}">
+{%- if name in ["idle", "checking", "up-to-date", "updates-available", "applying", "building", "error", "blocked"] %}
+<svg class="glyph" viewBox="0 0 24 24" width="{{ size }}" height="{{ size }}" aria-hidden="true">
+  <rect x="1" y="1" width="22" height="22" rx="5.5" fill="
+  {%- if name == "idle" %}#475569
+  {%- elif name == "checking" %}#2563eb
+  {%- elif name == "up-to-date" %}#15803d
+  {%- elif name == "updates-available" %}#d97706
+  {%- elif name == "applying" %}#7c3aed
+  {%- elif name == "building" %}#0e7490
+  {%- elif name == "error" %}#dc2626
+  {%- else %}#c2410c
+  {%- endif %}"/>
+  <g fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
   {%- if name == "idle" or name == "up-to-date" %}
-  <path d="M12 3v10"/><path d="m7 10 5 5 5-5"/><path d="M4 18.5h16"/>
+  <path d="M12 5.5v8"/><path d="m8 10.5 4 4 4-4"/><path d="M6.5 18h11"/>
   {%- elif name == "checking" %}
-  <path d="M12 3v10"/><path d="m7 10 5 5 5-5"/><path d="M4 18.5h16" stroke-dasharray="4 2" stroke-linecap="butt"/>
+  <path d="M12 5.5v8"/><path d="m8 10.5 4 4 4-4"/><path d="M5.3 18h13.4" stroke-dasharray="3.2 1.9" stroke-linecap="butt"/>
   {%- elif name == "updates-available" %}
-  <path d="M12 3v6"/><path d="M6.5 9h11L12 15.5Z" fill="currentColor" stroke="none"/><path d="M4 18.5h16"/>
+  <path d="M12 5.5v5"/><path d="M8 10.5h8L12 14.5Z" fill="#ffffff"/><path d="M6.5 18h11"/>
   {%- elif name == "applying" %}
-  <path d="M12 3v6"/><path d="M6.5 9h11L12 15.5Z" fill="currentColor" stroke="none"/><path d="M4 18.5h16" stroke-dasharray="4 2" stroke-linecap="butt"/>
+  <path d="M12 5.5v5"/><path d="M8 10.5h8L12 14.5Z" fill="#ffffff"/><path d="M5.3 18h13.4" stroke-dasharray="3.2 1.9" stroke-linecap="butt"/>
   {%- elif name == "building" %}
-  <path d="M12 3v6"/><path d="M6.5 9h11L12 15.5Z" fill="currentColor" stroke="none"/><path d="M4 18.5h16" stroke-opacity="0.3"/>
-  {%- if percent > 0 %}<path d="M4 18.5h{{ percent * 16 / 100 }}" stroke-linecap="butt"/>{% endif %}
+  <path d="M12 5.5v5"/><path d="M8 10.5h8L12 14.5Z" fill="#ffffff"/><path d="M6.5 18h11" stroke-opacity="0.35"/>
+  {%- if percent > 0 %}<path d="M6.5 18h{{ percent * 11 / 100 }}" stroke-linecap="butt"/>{% endif %}
   {%- elif name == "error" %}
-  <path d="M7.5 4v7.5"/><path d="m3.75 8.25 3.75 3.75 3.75-3.75"/><path d="M1.5 15.5h12"/><path d="M19.5 6v6.5"/><circle cx="19.5" cy="15.6" r="1.3" fill="currentColor" stroke="none"/>
-  {%- elif name == "blocked" %}
-  <path d="M12 3v6"/><path d="M6.5 9h11L12 15.5Z" fill="currentColor" stroke="none"/><path d="M4 18.5h5"/><path d="M15 18.5h5"/>
-  {%- elif name == "search" %}
+  <path d="M12 5v5"/><circle cx="12" cy="13.9" r="1.45" fill="#ffffff" stroke="none"/><path d="M6.5 18h11"/>
+  {%- else %}
+  <path d="M12 5.5v5"/><path d="M8 10.5h8L12 14.5Z" fill="#ffffff"/><path d="M6.5 18h2.7M14.8 18h2.7"/>
+  {%- endif %}
+  </g>
+</svg>
+{%- else %}
+<svg class="glyph" viewBox="0 0 24 24" width="{{ size }}" height="{{ size }}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="color:#cdd6f4">
+  {%- if name == "search" %}
   <circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.2 15.2 4.8 4.8"/>
   {%- elif name == "apply" %}
   <path d="M12 3v11"/><path d="m7 9.5 5 5 5-5"/><path d="M4 20h16"/>
@@ -53,4 +62,5 @@
   <path d="M6.5 6.5l11 11"/><path d="M17.5 6.5l-11 11"/>
   {%- endif %}
 </svg>
+{%- endif %}
 {%- endcomponent glyph %}

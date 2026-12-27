@@ -1,12 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"
-     color="#f9e2af" fill="none" stroke="currentColor" stroke-width="2"
-     stroke-linecap="round" stroke-linejoin="round">
+     color="#d97706">
   <!--
-    Wants attention, so the arrowhead is solid. The tip still lands at y=15.5
-    like the stroked variants: the baseline must not move between states or the
-    icon visibly jumps when the daemon changes state.
+    Wants attention, so the arrowhead is solid: the stroked chevron's
+    triangle, filled as well as stroked, so under the round join it has
+    exactly the chevron's footprint and the tip lands where it always does.
   -->
-  <path d="M12 3v6"/>
-  <path d="M6.5 9h11L12 15.5Z" fill="currentColor" stroke="none"/>
-  <path d="M4 18.5h16"/>
+  <rect x="1" y="1" width="22" height="22" rx="5.5" fill="currentColor"/>
+  <g fill="none" stroke="#ffffff" stroke-width="2.4"
+     stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 5.5v5"/>
+    <path d="M8 10.5h8L12 14.5Z" fill="#ffffff"/>
+    <path d="M6.5 18h11"/>
+  </g>
 </svg>

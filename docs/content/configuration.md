@@ -25,8 +25,8 @@ services.nixos-update-manager = {
   claudePackage = pkgs.claude-code;
 
   icons = {
-    error = "#f38ba8";
-    updatesAvailable = "#f9e2af";
+    error = "#b91c1c";
+    updatesAvailable = "#b45309";
   };
 };
 ```
@@ -316,25 +316,29 @@ behind until you close or discard the agent.
 
 The daemon ships its own icons and looks up no freedesktop icon names at all,
 so the tray survives a broken Qt or GTK icon theme. Every status icon is the
-same silhouette — an arrow landing on a baseline — and the state is carried by
-the arrowhead, the baseline and the colour.
+application mark's rounded tile with the same white glyph — an arrow landing on
+a baseline — and the state is carried by the tile's colour, the arrowhead and
+the baseline.
 
 {{ <status_icons /> }}
 
-Each state's colour is an option. Null keeps the icon package's default, so you
-can respell one without restating the palette:
+Each state's colour is an option: the colour of that state's tile. The glyph on
+it is white, so pick colours dark enough to carry white; a pale colour chosen
+for the older, tile-less icons will need darkening. Null keeps the icon
+package's default, so you can respell one without restating the palette. The
+defaults:
 
 ```nix
 icons = {
-  idle = "#cdd6f4";
-  checking = "#89b4fa";
-  upToDate = "#a6e3a1";
-  updatesAvailable = "#f9e2af";
-  applying = "#89dceb";
-  building = "#94e2d5";
-  error = "#f38ba8";
-  blocked = "#fab387";
-  menu = "#cdd6f4";     # the menu glyphs, which take no meaning from hue
+  idle = "#475569";
+  checking = "#2563eb";
+  upToDate = "#15803d";
+  updatesAvailable = "#d97706";
+  applying = "#7c3aed";
+  building = "#0e7490";
+  error = "#dc2626";
+  blocked = "#c2410c";
+  menu = "#cdd6f4";     # the menu glyphs, bare, which take no meaning from hue
 };
 ```
 
@@ -356,8 +360,8 @@ falls back to on its own. To render the icons yourself:
 
 ```nix
 iconPackage = pkgs.nixos-update-manager-icons.override {
-  error = "#ff0000";
-  building = "#94e2d5";
+  error = "#b91c1c";
+  building = "#0369a1";
 };
 ```
 

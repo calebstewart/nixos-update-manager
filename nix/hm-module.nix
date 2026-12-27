@@ -30,6 +30,22 @@ let
       '';
     };
 
+  # A status icon is the application mark's tile in this colour with a white
+  # glyph on it, so the colour has to carry white.
+  mkStatusColor =
+    when:
+    lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "#b91c1c";
+      description = ''
+        Colour (`#rrggbb`) of the rounded tile behind the status icon shown
+        ${when}. The glyph on it is white, so pick a colour dark enough to
+        carry white; a pale colour chosen for the older, tile-less icons
+        will need darkening. Null keeps the icon package's default.
+      '';
+    };
+
   iconOverrides = lib.filterAttrs (_: v: v != null) cfg.icons;
 in
 {
@@ -55,14 +71,14 @@ in
     # the user's (an update to decide on, a checkout to fix, something broke).
     # Overriding one keeps the rest at their defaults.
     icons = {
-      idle = mkIconColor "when no check has run yet";
-      checking = mkIconColor "while checking for updates";
-      upToDate = mkIconColor "when up to date";
-      updatesAvailable = mkIconColor "when an update is waiting to be built or applied";
-      applying = mkIconColor "while applying updates";
-      building = mkIconColor "while building the update";
-      error = mkIconColor "when the last operation failed";
-      blocked = mkIconColor "when uncommitted changes in the checkout block an update";
+      idle = mkStatusColor "when no check has run yet";
+      checking = mkStatusColor "while checking for updates";
+      upToDate = mkStatusColor "when up to date";
+      updatesAvailable = mkStatusColor "when an update is waiting to be built or applied";
+      applying = mkStatusColor "while applying updates";
+      building = mkStatusColor "while building the update";
+      error = mkStatusColor "when the last operation failed";
+      blocked = mkStatusColor "when uncommitted changes in the checkout block an update";
 
       # The menu glyphs are actions, so they take no meaning from their hue and
       # share one neutral colour.

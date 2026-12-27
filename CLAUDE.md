@@ -500,14 +500,16 @@ Things that are the way they are on purpose:
   > pending update. The Claude row shows whenever a failure is recorded; only
   "Open failure report" needs a terminal.
 - **The glyph is hand-written path data, not generated from `icons/`.** Strata
-  strokes `glyph-path` in its own colour with no fill or dash array, so the
-  dashed baseline is written as segments and the solid arrowhead as a closed
-  outline, and colour is lost. `icons/*.svg` stay the source of truth; when
+  strokes `glyph-path` in its own colour with no fill or dash array, so there
+  is no tile: it gets the tile's white glyph scaled x1.4 about the centre to
+  fill the 24-unit grid (baseline at y=20.5 in every state there), the dashed
+  baseline is written as segments and the solid arrowhead as the same triangle
+  closed, and colour is lost. `icons/*.svg` stay the source of truth; when
   they change, update the constants in `strata.rs`. The error dot is `h.01`,
   not zero-length: Strata strokes on a canvas, which prunes zero-length
   subpaths (Strata's own glyphs do the same). The building bar at 0 % is
-  omitted, because a round cap would draw a dot; its length is `16·percent/100`
-  in tenths, per whole percent.
+  omitted, because a round cap would draw a dot; its length is `15·percent/100`
+  in hundredths, exact per whole percent.
 - **Signals are believed only from the Strata name's current owner.** Any peer
   can send a signal with Strata's interface and path. Every `NameOwnerChanged`
   that gives the name an owner is a fresh strata-core with none of our tiles,
@@ -624,45 +626,56 @@ is looked up by name, so the icons survive a broken Qt or GTK platform theme:
   empty for the same reason;
 - notifications get an **absolute path** to the 64px PNG.
 
-**The status icons share one silhouette: an arrow landing on a baseline.**
-That mark is the identity and must stay in every state -- a tray icon's first
-job is to say *which daemon* it belongs to, and an earlier draft that used a
-plain ring as the constant element failed at exactly that (a ring plus a
-checkmark is indistinguishable from any VPN or sync indicator). State is carried
-by three channels layered on top:
+**Every status icon is the application mark, recoloured.** The rounded tile
+of `icons/app.svg` (`x=1 y=1 22x22 rx=5.5`, `currentColor`) in the state's
+colour, and on it the mark's own white glyph at stroke 2.4: an arrow landing on
+a baseline (`M12 5.5v8`, `m8 10.5 4 4 4-4`, `M6.5 18h11`). That glyph is the
+identity and must stay in every state -- a tray icon's first job is to say
+*which daemon* it belongs to, and an earlier draft that used a plain ring as
+the constant element failed at exactly that (a ring plus a checkmark is
+indistinguishable from any VPN or sync indicator). The tile supplies its own
+contrast, which is what lets one palette read on light and dark panels; the
+cost, accepted, is that a resting state is a block of colour rather than a
+bare glyph. State is carried by three channels:
 
 | Channel | Values |
 |---|---|
-| arrowhead | stroked (settled) / solid (wants attention, or data moving) |
-| baseline | solid (settled) / `4 2` dashed (busy) / gapped under the tip (blocked: the arrow cannot land) / faint track with a solid segment growing left to right (building) |
-| colour | one colour per state -- cool while the daemon works (checking, building, applying), warm when it is the user's turn (decide, fix the checkout, broke) |
+| tile colour | one per state -- cool while the daemon works (checking blue, building cyan, applying violet), warm when it is the user's turn (decide amber, fix the checkout orange, broke red), slate and green at rest. Teal is the mark's alone. |
+| arrowhead | stroked chevron (settled) / solid (wants attention, or data moving): the same triangle filled *and* stroked, so under the round join it has exactly the chevron's footprint |
+| baseline | solid (settled) / three butt dashes `3.2 1.9` over the round-capped extent `x 5.3-18.7` (busy) / gapped under the tip (blocked: the arrow cannot land) / track at 35 % with a solid segment growing left to right (building) |
 
-Two consequences worth knowing before editing the art. The baseline sits at the
-same `y` in every state on purpose, so the glyph does not visibly jump when the
-daemon changes state -- including across the 21 building frames. And `idle` and
+Consequences worth knowing before editing the art. The baseline sits at `y=18`
+in every state on purpose, so the glyph does not visibly jump when the daemon
+changes state -- including across the 21 building frames. `idle` and
 `up-to-date` are deliberately the same shape, separated only by hue -- both mean
 "nothing to do", and `idle` only exists until the first check runs. `error` is
-still the single state that breaks the pattern: the arrow shrinks to ~70% to
-make room for an exclamation, which is worth the lost size there and nowhere
-else; `blocked` and `building` keep the full-size arrow and vary only the
-baseline.
+the single state that breaks the pattern: the arrow is replaced by an
+exclamation landing on the baseline. An earlier design kept a ~70 % arrow beside
+the bang; inside the tile at 16px that left two marks of ~4px each, and the
+tile, its hue and the baseline already say which daemon it is. The glyph is
+white and hard-coded, like `app.svg`'s, so every status colour has to carry
+white: the defaults are 600-700 shades, and an override picked for the older
+bare pastel glyphs (the `icons.<state>` option descriptions say so) will need
+darkening. The menu glyphs stay bare, stroke 2, `currentColor`: menu rows are
+monochrome, and a tile there would be noise.
 
-`icons/` holds the SVG sources -- one 24px grid, all strokes `currentColor` --
-and `nix/icons.nix` rasterizes them with `resvg --stylesheet`, one colour per
-argument (the states are `Status` context, the menu glyphs are `Actions`):
+`icons/` holds the SVG sources -- one 24px grid, everything coloured through
+`currentColor` -- and `nix/icons.nix` rasterizes them with `resvg
+--stylesheet`, one colour per argument (the states are `Status` context, the
+menu glyphs are `Actions`):
 
 ```nix
-pkgs.nixos-update-manager-icons.override { error = "#ff0000"; }
+pkgs.nixos-update-manager-icons.override { error = "#b91c1c"; }
 ```
 
 The building frames come out of that same stylesheet: `building.svg` draws the
 bar as a second copy of the baseline with `stroke-linecap="butt"` (a round cap
 on a zero-length dash renders as a dot, so 0 % would not be empty), and each
 frame's CSS sets `#progress { stroke-dasharray: <L> 100 }` with `L` the first
-`16·p/100` units of the 16-unit baseline. Verified on resvg 0.48 to render
+`11·p/100` units of the 11-unit baseline. Verified on resvg 0.48 to render
 byte-identically to an explicit `h<L>` path. Lengths are absolute because resvg
-does **not** honour `pathLength`; the derivation computes them in tenths, exact
-for multiples of 5. The plain `building.png` is the 0 % frame, so the state has
+does **not** honour `pathLength`; the derivation computes them in hundredths
+(`p·11`), exact for every whole percent. The plain `building.png` is the 0 % frame, so the state has
 a name without a fraction; a frame the daemon cannot load falls back to
 `applying`'s pixmaps (and `blocked` to `error`'s), so an icons derivation that
 predates a state still keeps the tray on our own art.
@@ -689,8 +702,11 @@ the icons package's, and putting that store path in the package would make a
 palette change recompile the crate. Users of the bare package get no entry.
 
 **The application mark, `icons/app.svg`, is not a state icon.** It is the
-project's identity: the idle glyph (arrow on a baseline, shortened and
-stroked at 2.4 so it holds at 16px) in white on a rounded tile. The tile is
+project's identity: the arrow on a baseline, shortened and stroked at 2.4 so
+it holds at 16px, in white on a rounded tile -- and the template every status
+icon is drawn on, so `idle.svg` is this file in slate. Change the glyph or the
+tile here and change the eight status sources (and `strata.rs`, scaled) with
+it. The tile is
 part of the mark and supplies its own contrast, which is why one file works on
 light and dark backgrounds with no media query (GitHub's README, a favicon, a
 desktop entry). The tile is `currentColor`, with `color="#0f766e"` on the root

@@ -1,8 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"
      color="#0f766e">
   <!--
-    The application mark: the tray's idle glyph, an arrow landing on a
-    baseline, in white on a rounded tile. The tile is part of the mark and
+    The application mark: an arrow landing on a baseline, in white on a
+    rounded tile. Every status icon is this drawing recoloured (idle.svg is
+    it in slate), so a change here is a change to all eight. The tile is part of the mark and
     supplies its own contrast, so this one file reads on light and dark
     backgrounds alike (a favicon, GitHub's README, a desktop entry) with no
     media query.
@@ -13,8 +14,8 @@
     `app` argument like any other icon; the `color` above is the default for
     every place that renders this file directly.
 
-    Drawn for 16px: the arrow is shorter and the stroke heavier than the tray
-    glyph's, so the shaft, head and baseline stay three separate marks.
+    Drawn for 16px: the arrow is short and the stroke heavy, so the shaft,
+    head and baseline stay three separate marks.
   -->
   <rect x="1" y="1" width="22" height="22" rx="5.5" fill="currentColor"/>
   <g fill="none" stroke="#ffffff" stroke-width="2.4"

@@ -1,8 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"
-     color="#a6e3a1" fill="none" stroke="currentColor" stroke-width="2"
+     color="#15803d">
+  <!--
+    The resting shape (see idle.svg), on green.
+  -->
+  <rect x="1" y="1" width="22" height="22" rx="5.5" fill="currentColor"/>
+  <g fill="none" stroke="#ffffff" stroke-width="2.4"
      stroke-linecap="round" stroke-linejoin="round">
-  <!-- The resting shape (see idle.svg), in green. -->
-  <path d="M12 3v10"/>
-  <path d="m7 10 5 5 5-5"/>
-  <path d="M4 18.5h16"/>
+    <path d="M12 5.5v8"/>
+    <path d="m8 10.5 4 4 4-4"/>
+    <path d="M6.5 18h11"/>
+  </g>
 </svg>
