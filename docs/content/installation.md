@@ -22,9 +22,10 @@ command-line flag.
   running in the session.
 - **A StatusNotifierItem host** — most bars and desktop shells are one — and a
   notification daemon.
-- **A clean working tree** when a check runs. The daemon builds from what is
-  committed on `main`; anything uncommitted puts it in the blocked state until
-  you commit.
+- **Committed work, before you apply.** The daemon builds from what is
+  committed on `main`, so uncommitted changes are left out of the update. They
+  only stop an apply when they might be what is running; see
+  [the checkout and the branch](@/configuration.md#the-checkout-and-the-branch).
 
 ## Add the flake
 
