@@ -147,6 +147,7 @@ D='@D@'
 echo "systemctl $*" >> "$D/calls"
 case "$1" in
 cat)
+  if [ -f "$D/unit.masked" ]; then echo '# Unit '"$3"' is masked.'; exit 0; fi
   if [ -f "$D/unit.installed" ]; then echo '# /etc/systemd/system/nixos-update-apply@.service'; exit 0; fi
   echo "No files found for $3." >&2
   exit 1

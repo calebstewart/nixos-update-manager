@@ -62,15 +62,22 @@ fn unescaped(b: u8) -> bool {
 }
 
 /// Is the template installed? `systemctl cat` on the template reads its
-/// unit file and nothing else: no instance is loaded into PID 1, no polkit
-/// question is asked, and a masked or missing template is a non-zero exit,
-/// which falls back to `run0`. Asked at every apply rather than once at
-/// startup, so installing or removing the module needs no daemon restart.
+/// unit file and nothing else: no instance is loaded into PID 1 and no
+/// polkit question is asked. A missing template is a non-zero exit; a
+/// masked one exits 0 but prints only `# Unit <name> is masked.`, so that
+/// line is looked for too. Either falls back to `run0`. Asked at every apply
+/// rather than once at startup, so installing or removing the module needs
+/// no daemon restart.
 pub(super) fn installed() -> bool {
     Command::new(systemctl())
         .args(["cat", "--no-pager", TEMPLATE])
         .output()
-        .is_ok_and(|output| output.status.success())
+        .is_ok_and(|output| {
+            output.status.success()
+                && !String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .any(|line| line.starts_with("# Unit ") && line.ends_with(" is masked."))
+        })
 }
 
 /// Start the instance for `action` on `system_path` and wait for it.
