@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::Parser;
 
 #[derive(Parser, Debug)]
@@ -22,6 +22,11 @@ pub struct Args {
     /// Branch the update check builds on
     #[arg(long, default_value = "nixos-update")]
     branch: String,
+
+    /// The checkout's own branch: what a check builds from and what a
+    /// successful apply fast-forwards to the update
+    #[arg(long, env = "NIXOS_UPDATE_MAIN_BRANCH", default_value = "main")]
+    main_branch: String,
 
     /// Directory for the worktree, build out-links and persisted state
     #[arg(long)]
@@ -141,6 +146,8 @@ pub struct Config {
     pub host: String,
     pub user: String,
     pub branch: String,
+    /// The branch updates are checked against and merged into.
+    pub main_branch: String,
     pub cache_dir: PathBuf,
     pub icon_dir: Option<PathBuf>,
     /// None disables the troubleshooting entries: there is nothing to open
@@ -169,8 +176,40 @@ fn sibling_dialog() -> Option<PathBuf> {
     candidate.exists().then_some(candidate)
 }
 
+/// Refuse a value that is not the name of a local branch. The name reaches
+/// `rev-parse`, `worktree add` and a `fetch .` refspec, which accept any
+/// revision: `HEAD` or `origin/trunk` would check fine and then make the
+/// apply create a stray local branch of that name while the user's real
+/// branch never got the lock.
+fn check_branch_name(flag: &str, name: &str) -> Result<()> {
+    if name.is_empty() {
+        bail!("{flag} must not be empty");
+    }
+    if name == "HEAD" || name.starts_with("refs/") || name.starts_with('-') {
+        bail!("{flag} '{name}' is not a local branch name");
+    }
+    let out = std::process::Command::new("git")
+        .args(["check-ref-format", "--branch", name])
+        .output()
+        .context("failed to run git check-ref-format")?;
+    // `--branch` also expands `@{-1}` and friends; the name must be literal.
+    if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != name {
+        bail!("{flag} '{name}' is not a valid branch name");
+    }
+    Ok(())
+}
+
 impl Args {
     pub fn resolve(self) -> Result<Config> {
+        check_branch_name("--main-branch", &self.main_branch)?;
+        if self.main_branch == self.branch {
+            bail!(
+                "--main-branch and --branch are both '{}'; the update branch must be \
+                 a different branch from the one it is merged into",
+                self.branch
+            );
+        }
+
         let home = std::env::var("HOME").context("HOME is not set")?;
 
         let flake = self.flake;
@@ -206,6 +245,7 @@ impl Args {
             host,
             user,
             branch: self.branch,
+            main_branch: self.main_branch,
             cache_dir,
             icon_dir: self.icon_dir,
             terminal,
@@ -382,6 +422,94 @@ mod tests {
 
         let defaulted = Args::parse_from(["nixos-update-manager", "--flake", "/x"]);
         assert_eq!(defaulted.terminal_arg, vec!["-e".to_string()]);
+    }
+
+    /// The default is what every existing install already uses, and the flag
+    /// has to reach the field.
+    #[test]
+    fn main_branch_defaults_to_main() {
+        let args = Args::parse_from(["nixos-update-manager", "--flake", "/x"]);
+        assert_eq!(args.main_branch, "main");
+        let args = Args::parse_from([
+            "nixos-update-manager",
+            "--flake",
+            "/x",
+            "--main-branch",
+            "trunk",
+        ]);
+        assert_eq!(args.main_branch, "trunk");
+    }
+
+    /// With both names equal the worktree would `worktree add -B` and later
+    /// `reset --hard` the user's own branch: the one misconfiguration that
+    /// destroys work, so it is refused before anything touches git.
+    #[test]
+    fn the_main_branch_and_the_update_branch_must_differ() {
+        let args = Args::parse_from([
+            "nixos-update-manager",
+            "--flake",
+            "/x",
+            "--host",
+            "h",
+            "--user",
+            "u",
+            "--cache-dir",
+            "/tmp/x",
+            "--main-branch",
+            "nixos-update",
+        ]);
+        let err = args.resolve().unwrap_err();
+        assert!(format!("{err:#}").contains("--main-branch"), "{err:#}");
+    }
+
+    /// Names that git would accept as a revision but that are not a local
+    /// branch must be refused: the apply would otherwise create a stray
+    /// branch of that name and report success with the lock unmerged.
+    #[test]
+    fn a_main_branch_that_is_not_a_branch_name_is_refused() {
+        for bad in ["HEAD", "refs/heads/trunk", "-x", "a..b", "@{-1}", "x y"] {
+            let args = Args::parse_from([
+                "nixos-update-manager",
+                "--flake",
+                "/x",
+                "--host",
+                "h",
+                "--user",
+                "u",
+                "--cache-dir",
+                "/tmp/x",
+                &format!("--main-branch={bad}"),
+            ]);
+            let err = args.resolve().unwrap_err();
+            assert!(
+                format!("{err:#}").contains("--main-branch"),
+                "{bad}: {err:#}"
+            );
+        }
+    }
+
+    /// `resolve()` is the only thing between the flag and the worker's
+    /// `Config`; every worker test builds that by hand.
+    #[test]
+    fn resolve_carries_the_main_branch_into_the_config() {
+        let args = Args::parse_from([
+            "nixos-update-manager",
+            "--flake",
+            "/x",
+            "--host",
+            "h",
+            "--user",
+            "u",
+            "--cache-dir",
+            "/tmp/x",
+            "--main-branch",
+            "trunk",
+        ]);
+        let _guard = crate::test_support::env_lock();
+        if std::env::var_os("HOME").is_none() {
+            std::env::set_var("HOME", "/tmp");
+        }
+        assert_eq!(args.resolve().unwrap().main_branch, "trunk");
     }
 
     /// There is no sensible default for the checkout, so the daemon refuses

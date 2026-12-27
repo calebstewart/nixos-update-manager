@@ -516,7 +516,7 @@ impl Worker {
                 return Ok(Persisted::Applied);
             }
         }
-        if git::rev_parse(&self.cfg.flake, "main")? != p.main_rev {
+        if git::rev_parse(&self.cfg.flake, &git::branch_ref(&self.cfg.main_branch))? != p.main_rev {
             return Ok(Persisted::Stale);
         }
         let pending = match (&p.system_path, &p.home_path) {
@@ -728,7 +728,8 @@ impl Worker {
     /// and `flake.lock` hashing to `lock_hash`.
     fn restore_worktree_lock(&self, pending: &PendingUpdate, lock: &[u8]) -> Result<bool> {
         let worktree = self.cfg.worktree();
-        if git::rev_parse(&self.cfg.flake, "main")? != pending.main_rev
+        if git::rev_parse(&self.cfg.flake, &git::branch_ref(&self.cfg.main_branch))?
+            != pending.main_rev
             || git::rev_parse(&worktree, "HEAD")? != pending.main_rev
         {
             return Ok(false);
@@ -752,8 +753,8 @@ impl Worker {
         let flake = &self.cfg.flake;
         let worktree = self.cfg.worktree();
 
-        let main_rev = git::rev_parse(flake, "main")?;
-        git::ensure_worktree(flake, &worktree, &self.cfg.branch)?;
+        let main_rev = git::rev_parse(flake, &git::branch_ref(&self.cfg.main_branch))?;
+        git::ensure_worktree(flake, &worktree, &self.cfg.branch, &self.cfg.main_branch)?;
 
         // The old side first, while the worktree still sits at main.
         let old_system = nix::eval_roots(&self.cfg.system_roots_installable())?;
@@ -898,10 +899,12 @@ impl Worker {
         let flake = &self.cfg.flake;
         let worktree = self.cfg.worktree();
 
-        if git::rev_parse(flake, "main")? != p.main_rev {
+        if git::rev_parse(flake, &git::branch_ref(&self.cfg.main_branch))? != p.main_rev {
             return Ok(BuildOutcome::Stale {
-                message: "main moved since the last check; run Check for updates again."
-                    .to_string(),
+                message: format!(
+                    "{} moved since the last check; run Check for updates again.",
+                    self.cfg.main_branch
+                ),
             });
         }
         if !worktree.join("flake.lock").is_file()
@@ -1119,10 +1122,12 @@ impl Worker {
     fn do_apply(&self, p: &PendingUpdate, mode: ApplyMode) -> Result<ApplyOutcome> {
         let flake = &self.cfg.flake;
 
-        if git::rev_parse(flake, "main")? != p.main_rev {
+        if git::rev_parse(flake, &git::branch_ref(&self.cfg.main_branch))? != p.main_rev {
             return Ok(ApplyOutcome::Stale {
-                message: "main moved since the last check; run Check for updates again."
-                    .to_string(),
+                message: format!(
+                    "{} moved since the last check; run Check for updates again.",
+                    self.cfg.main_branch
+                ),
             });
         }
 
@@ -1198,8 +1203,8 @@ impl Worker {
             if let Err(err) = self.merge_back(p) {
                 caveats.push(format!(
                     "The update was applied, but flake.lock could not be fast-forwarded into \
-                     main ({err:#}). Merge branch '{}' manually.",
-                    self.cfg.branch
+                     {} ({err:#}). Merge branch '{}' manually.",
+                    self.cfg.main_branch, self.cfg.branch
                 ));
             }
         }
@@ -1321,7 +1326,13 @@ impl Worker {
     }
 
     fn merge_back(&self, p: &PendingUpdate) -> Result<()> {
-        merge_lock(&self.cfg.flake, &self.cfg.worktree(), &self.cfg.branch, p)
+        merge_lock(
+            &self.cfg.flake,
+            &self.cfg.worktree(),
+            &self.cfg.branch,
+            &self.cfg.main_branch,
+            p,
+        )
     }
 }
 
@@ -1338,7 +1349,13 @@ fn worktree_has_update_lock(flake: &Path, worktree: &Path, p: &PendingUpdate) ->
 }
 
 /// Commit the update's lock on `branch` and fast-forward `main` to it.
-fn merge_lock(flake: &Path, worktree: &Path, branch: &str, p: &PendingUpdate) -> Result<()> {
+fn merge_lock(
+    flake: &Path,
+    worktree: &Path,
+    branch: &str,
+    main: &str,
+    p: &PendingUpdate,
+) -> Result<()> {
     if git::lock_changed(worktree)? {
         git::commit_lock(worktree)?;
     }
@@ -1356,16 +1373,16 @@ fn merge_lock(flake: &Path, worktree: &Path, branch: &str, p: &PendingUpdate) ->
         );
     }
     // Already merged by an earlier, partially completed apply.
-    if git::rev_parse(flake, "main")? == git::rev_parse(flake, branch)? {
+    if git::rev_parse(flake, &git::branch_ref(main))? == git::rev_parse(flake, branch)? {
         return Ok(());
     }
     if git::path_dirty(flake, "flake.lock")? {
         bail!("flake.lock was modified locally during the apply");
     }
-    if git::rev_parse(flake, "main")? != p.main_rev {
-        bail!("main moved during the apply");
+    if git::rev_parse(flake, &git::branch_ref(main))? != p.main_rev {
+        bail!("{main} moved during the apply");
     }
-    git::merge_back(flake, branch)
+    git::merge_back(flake, branch, main)
 }
 
 /// Is `actual` (a `flake.lock` blob id) the lock of the update identified by
@@ -1826,20 +1843,25 @@ mod tests {
         assert_eq!(idle.wakeup(now), Schedule::IDLE);
     }
 
-    use crate::updater::git::tests::{commit_all, scratch_repo};
+    use crate::updater::git::tests::{commit_all, scratch_repo_on};
     use nixos_update_manager::Counts;
 
     /// A scratch repo with its update worktree, and the update a check would
     /// have recorded: `checked\n` written over main's `flake.lock`.
     fn checked_update(name: &str) -> (PathBuf, PathBuf, PendingUpdate) {
-        let repo = scratch_repo(name);
+        checked_update_on(name, "main")
+    }
+
+    /// The same, on a main branch of another name.
+    fn checked_update_on(name: &str, main: &str) -> (PathBuf, PathBuf, PendingUpdate) {
+        let repo = scratch_repo_on(name, main);
         let wt = repo.parent().unwrap().join("worktree");
         // The worktree shares the repo's config, so this lets `commit_lock`
         // commit in a sandbox with no git identity.
         git::git(&repo, &["config", "user.name", "test"]).unwrap();
         git::git(&repo, &["config", "user.email", "test@example.invalid"]).unwrap();
         git::git(&repo, &["config", "commit.gpgsign", "false"]).unwrap();
-        git::ensure_worktree(&repo, &wt, "nixos-update").unwrap();
+        git::ensure_worktree(&repo, &wt, "nixos-update", main).unwrap();
         std::fs::write(wt.join("flake.lock"), "checked\n").unwrap();
         let p = PendingUpdate {
             summary: Summary {
@@ -1849,7 +1871,7 @@ mod tests {
             },
             system_path: Some("/nix/store/aaa".into()),
             home_path: Some("/nix/store/bbb".into()),
-            main_rev: git::rev_parse(&repo, "main").unwrap(),
+            main_rev: git::rev_parse(&repo, main).unwrap(),
             lock_hash: git::hash_object(&wt, "flake.lock").unwrap(),
             packages: Vec::new(),
             inputs: Vec::new(),
@@ -1870,7 +1892,7 @@ mod tests {
     #[test]
     fn a_reset_worktree_no_longer_holds_the_update_lock() {
         let (repo, wt, p) = checked_update("reset-lock");
-        git::ensure_worktree(&repo, &wt, "nixos-update").unwrap();
+        git::ensure_worktree(&repo, &wt, "nixos-update", "main").unwrap();
         assert!(!worktree_has_update_lock(&repo, &wt, &p).unwrap());
     }
 
@@ -1888,16 +1910,28 @@ mod tests {
         let (repo, wt, mut p) = checked_update("v1-lock");
         p.lock_hash = String::new();
         assert!(worktree_has_update_lock(&repo, &wt, &p).unwrap());
-        git::ensure_worktree(&repo, &wt, "nixos-update").unwrap();
+        git::ensure_worktree(&repo, &wt, "nixos-update", "main").unwrap();
         assert!(!worktree_has_update_lock(&repo, &wt, &p).unwrap());
     }
 
     #[test]
     fn merging_the_checked_lock_fast_forwards_main_to_it() {
         let (repo, wt, p) = checked_update("merge-ok");
-        merge_lock(&repo, &wt, "nixos-update", &p).unwrap();
+        merge_lock(&repo, &wt, "nixos-update", "main", &p).unwrap();
         assert_eq!(
             git::blob_at(&repo, "main", "flake.lock").unwrap(),
+            p.lock_hash
+        );
+    }
+
+    /// Guards the bug: the merge used to name `main` and fail on a checkout
+    /// whose branch is called something else.
+    #[test]
+    fn merging_into_a_main_branch_of_another_name() {
+        let (repo, wt, p) = checked_update_on("merge-trunk", "trunk");
+        merge_lock(&repo, &wt, "nixos-update", "trunk", &p).unwrap();
+        assert_eq!(
+            git::blob_at(&repo, "trunk", "flake.lock").unwrap(),
             p.lock_hash
         );
     }
@@ -1907,9 +1941,9 @@ mod tests {
     #[test]
     fn a_reset_worktree_is_not_reported_as_already_merged() {
         let (repo, wt, p) = checked_update("merge-reset");
-        git::ensure_worktree(&repo, &wt, "nixos-update").unwrap();
+        git::ensure_worktree(&repo, &wt, "nixos-update", "main").unwrap();
         let main_before = git::rev_parse(&repo, "main").unwrap();
-        assert!(merge_lock(&repo, &wt, "nixos-update", &p).is_err());
+        assert!(merge_lock(&repo, &wt, "nixos-update", "main", &p).is_err());
         assert_eq!(git::rev_parse(&repo, "main").unwrap(), main_before);
     }
 
@@ -1917,8 +1951,8 @@ mod tests {
     #[test]
     fn merging_twice_is_not_an_error() {
         let (repo, wt, p) = checked_update("merge-twice");
-        merge_lock(&repo, &wt, "nixos-update", &p).unwrap();
-        merge_lock(&repo, &wt, "nixos-update", &p).unwrap();
+        merge_lock(&repo, &wt, "nixos-update", "main", &p).unwrap();
+        merge_lock(&repo, &wt, "nixos-update", "main", &p).unwrap();
         assert_eq!(
             git::blob_at(&repo, "main", "flake.lock").unwrap(),
             p.lock_hash
@@ -1931,7 +1965,7 @@ mod tests {
         std::fs::write(wt.join("flake.lock"), "other\n").unwrap();
         commit_all(&wt, "someone else's bump");
         let main_before = git::rev_parse(&repo, "main").unwrap();
-        assert!(merge_lock(&repo, &wt, "nixos-update", &p).is_err());
+        assert!(merge_lock(&repo, &wt, "nixos-update", "main", &p).is_err());
         assert_eq!(git::rev_parse(&repo, "main").unwrap(), main_before);
     }
 
@@ -2072,7 +2106,12 @@ mod tests {
     /// A worker on a scratch checkout, with its cache next to it (outside the
     /// repository, so the worktree it holds never makes `main` look dirty).
     fn fake_worker(name: &str) -> (Worker, Log, PathBuf) {
-        let repo = scratch_repo(&format!("worker-{name}"));
+        fake_worker_on(name, "main")
+    }
+
+    /// The same, on a checkout whose main branch has another name.
+    fn fake_worker_on(name: &str, main: &str) -> (Worker, Log, PathBuf) {
+        let repo = scratch_repo_on(&format!("worker-{name}"), main);
         git::git(&repo, &["config", "user.name", "test"]).unwrap();
         git::git(&repo, &["config", "user.email", "test@example.invalid"]).unwrap();
         git::git(&repo, &["config", "commit.gpgsign", "false"]).unwrap();
@@ -2081,6 +2120,7 @@ mod tests {
             host: "test-host".into(),
             user: "test".into(),
             branch: "nixos-update".into(),
+            main_branch: main.into(),
             cache_dir: repo.parent().unwrap().join("cache"),
             icon_dir: None,
             terminal: None,
@@ -2108,7 +2148,13 @@ mod tests {
     /// the worktree and the record in state.json.
     fn leave_unbuilt_update(worker: &Worker) -> PendingUpdate {
         let wt = worker.cfg.worktree();
-        git::ensure_worktree(&worker.cfg.flake, &wt, &worker.cfg.branch).unwrap();
+        git::ensure_worktree(
+            &worker.cfg.flake,
+            &wt,
+            &worker.cfg.branch,
+            &worker.cfg.main_branch,
+        )
+        .unwrap();
         std::fs::write(wt.join("flake.lock"), "checked\n").unwrap();
         let p = PendingUpdate {
             summary: Summary {
@@ -2118,7 +2164,7 @@ mod tests {
             },
             system_path: None,
             home_path: None,
-            main_rev: git::rev_parse(&worker.cfg.flake, "main").unwrap(),
+            main_rev: git::rev_parse(&worker.cfg.flake, &worker.cfg.main_branch).unwrap(),
             lock_hash: git::hash_object(&wt, "flake.lock").unwrap(),
             packages: Vec::new(),
             inputs: Vec::new(),

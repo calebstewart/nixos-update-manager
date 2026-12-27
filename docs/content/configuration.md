@@ -35,7 +35,8 @@ services.nixos-update-manager = {
 |---|---|---|---|
 | `enable` | bool | `false` | Run the daemon as a user service bound to `graphical-session.target`. |
 | `flakePath` | string | *required* | Git checkout of the flake to update and merge back into. |
-| `branch` | string | `"nixos-update"` | Branch the update is built on, in a worktree of its own. Fast-forwarded into `main` after a successful apply. |
+| `branch` | string | `"nixos-update"` | Branch the update is built on, in a worktree of its own. Fast-forwarded into `mainBranch` after a successful apply. |
+| `mainBranch` | string | `"main"` | The checkout's own branch: what checks build from and what a successful apply fast-forwards. Must differ from `branch`. |
 | `checkInterval` | null or span | `null` | Check on this interval unasked (`"30m"`, `"6h"`, `"1h30m"`, `"1d"`). Null means only from the tray. |
 | `autoBuild` | bool | `false` | Build as soon as a scheduled check finds an update. Applying is never automatic. |
 | `quietInputs` | list of string | `[ ]` | Inputs whose movement alone a scheduled check does not notify about. Still updated and built. |
@@ -56,7 +57,7 @@ It is a *path*, not a flake reference: the daemon runs git in it.
 The daemon never touches your working copy. It keeps a `git worktree` of the
 checkout on `branch` under `~/.cache/nixos-update-manager/worktree`, runs
 `nix flake update` there, and builds from that. After an apply succeeds, the
-lock bump is fast-forwarded from `branch` into `main`, leaving the checkout as
+lock bump is fast-forwarded from `branch` into `mainBranch` (`main` unless you set it), leaving the checkout as
 if you had updated and committed it yourself.
 
 The consequence is the blocked state: any output from
@@ -221,7 +222,7 @@ Each flag's environment-variable equivalent is what a unit file of your own
 would set.
 
 ```
-nixos-update-manager --flake PATH [--branch NAME] [--host NAME] [--user NAME]
+nixos-update-manager --flake PATH [--branch NAME] [--main-branch NAME] [--host NAME] [--user NAME]
     [--cache-dir DIR] [--icon-dir DIR] [--terminal CMD] [--terminal-arg ARG]...
     [--editor CMD] [--claude PATH] [--review-dialog PATH]
     [--check-interval SPAN] [--auto-build] [--quiet-input NAME]...
@@ -233,6 +234,7 @@ nixos-update-manager --flake PATH [--branch NAME] [--host NAME] [--user NAME]
 | `--host NAME` | `NIXOS_UPDATE_HOST` | the machine's hostname |
 | `--user NAME` | `NIXOS_UPDATE_USER` | `$USER` |
 | `--branch NAME` | — | `nixos-update` |
+| `--main-branch NAME` | `NIXOS_UPDATE_MAIN_BRANCH` | `main` |
 | `--cache-dir DIR` | — | `$XDG_CACHE_HOME/nixos-update-manager` |
 | `--icon-dir DIR` | `NIXOS_UPDATE_ICON_DIR` | set by the package's wrapper |
 | `--terminal CMD` | `NIXOS_UPDATE_TERMINAL` | `$TERMINAL` |

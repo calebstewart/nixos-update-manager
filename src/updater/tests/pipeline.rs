@@ -148,10 +148,10 @@ exec "$1"
 "#;
 
 /// The new home generation's `activate`: points the home profile at
-/// itself, and records which lock `main` carried when it ran -- the
+/// itself, and records which lock the main branch carried when it ran -- the
 /// merge has to have happened by then.
 const ACTIVATE: &str = r#"#!/bin/sh
-echo "activate main-lock=$(git -C '@FLAKE@' show main:flake.lock)" >> '@D@/calls'
+echo "activate main-lock=$(git -C '@FLAKE@' show '@MAIN@':flake.lock)" >> '@D@/calls'
 ln -sfn '@STORE@/home-new' '@STATE@/nix/profiles/home-manager'
 "#;
 
@@ -220,6 +220,7 @@ impl StandIns {
                 .replace("@STORE@", &store.display().to_string())
                 .replace("@STATE@", &state.display().to_string())
                 .replace("@FLAKE@", &worker.cfg.flake.display().to_string())
+                .replace("@MAIN@", &worker.cfg.main_branch)
         };
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -320,7 +321,7 @@ fn pending_of(worker: &Worker) -> PendingUpdate {
 }
 
 fn main_lock(worker: &Worker) -> String {
-    git::blob_at(&worker.cfg.flake, "main", "flake.lock").unwrap()
+    git::blob_at(&worker.cfg.flake, &worker.cfg.main_branch, "flake.lock").unwrap()
 }
 
 /// The blob id `UPDATED_LOCK` has, which is what a check records.
@@ -350,7 +351,12 @@ fn restart(worker: &Worker) -> (Worker, Log) {
 
 /// A worker that has checked and found the stand-ins' update, unbuilt.
 fn checked(name: &str) -> (Worker, Log, StandIns) {
-    let (mut worker, log, _repo) = fake_worker(name);
+    checked_on(name, "main")
+}
+
+/// The same, on a checkout whose main branch has another name.
+fn checked_on(name: &str, main: &str) -> (Worker, Log, StandIns) {
+    let (mut worker, log, _repo) = fake_worker_on(name, main);
     let s = StandIns::new(&worker);
     s.knob("update.lock", UPDATED_LOCK);
     worker.check(Trigger::Manual);
@@ -361,7 +367,12 @@ fn checked(name: &str) -> (Worker, Log, StandIns) {
 
 /// A worker holding the stand-ins' update, built.
 fn built(name: &str) -> (Worker, Log, StandIns) {
-    let (mut worker, log, s) = checked(name);
+    built_on(name, "main")
+}
+
+/// The same, on a checkout whose main branch has another name.
+fn built_on(name: &str, main: &str) -> (Worker, Log, StandIns) {
+    let (mut worker, log, s) = checked_on(name, main);
     worker.build(Trigger::Manual);
     assert!(pending_of(&worker).built());
     take(&log);
@@ -1195,6 +1206,54 @@ fn a_failed_lock_merge_is_a_caveat_on_a_finished_apply() {
     assert!(!worker.cfg.state_file().exists());
 }
 
+/// A checkout whose branch is not called `main` can be checked, built and
+/// applied: the issue's acceptance criterion. The merge into the main branch
+/// has to land before home activation, as for any other.
+#[test]
+fn a_checkout_on_another_main_branch_checks_builds_and_applies() {
+    let (mut worker, log, repo) = fake_worker_on("e2e-trunk", "trunk");
+    let s = StandIns::new(&worker);
+    s.knob("update.lock", UPDATED_LOCK);
+
+    worker.check(Trigger::Manual);
+    assert!(matches!(worker.state, State::UpdatesAvailable(_)));
+    assert_eq!(
+        pending_of(&worker).main_rev,
+        git::rev_parse(&repo, "trunk").unwrap()
+    );
+
+    worker.build(Trigger::Manual);
+    assert!(pending_of(&worker).built());
+
+    take(&log);
+    worker.apply(ApplyMode::Full);
+
+    assert_eq!(
+        take(&log),
+        applied(Seen::Info("Update applied".into(), SUMMARY.into()))
+    );
+    assert_eq!(main_lock(&worker), updated_lock_hash(&worker));
+    assert_eq!(s.count("activate main-lock=updated"), 1);
+    assert_eq!(s.home_profile(), s.store.join("home-new"));
+    assert!(!worker.cfg.state_file().exists());
+    assert!(worker.last_error.is_none());
+}
+
+/// The stale message names the configured branch, not a hard-coded one.
+#[test]
+fn a_moved_main_branch_is_named_in_the_stale_message() {
+    let (mut worker, log, _s) = built_on("e2e-trunk-stale", "trunk");
+    std::fs::write(worker.cfg.flake.join("other.txt"), "moved\n").unwrap();
+    commit_all(&worker.cfg.flake, "trunk moves on");
+
+    worker.apply(ApplyMode::Full);
+
+    assert!(take(&log).contains(&Seen::Error(
+        "Update no longer applies".into(),
+        "trunk moved since the last check; run Check for updates again.".into()
+    )));
+}
+
 /// A built update whose `main` moved is refused before anything is
 /// escalated.
 #[test]
@@ -1300,4 +1359,69 @@ fn quiet_movement_on_top_of_an_unannounced_auto_build_update_still_notifies() {
     let second = quiet(take(&log));
     assert!(second.contains(&Seen::UpdatesAvailable { built: true }));
     assert!(pending_of(&worker).built());
+}
+
+/// Guards the restart path on a main branch that is not `main`: a failed
+/// `rev_parse` there maps to Stale and silently drops the pending update.
+#[test]
+fn a_built_update_on_another_main_branch_survives_a_restart() {
+    let (worker, _log, _s) = built_on("e2e-trunk-restore-built", "trunk");
+    let before = pending_of(&worker);
+    let (mut worker, log) = restart(&worker);
+
+    worker.restore();
+
+    assert_eq!(take(&log), vec![Seen::State("UpdatesAvailable")]);
+    assert_eq!(pending_of(&worker), before);
+}
+
+/// The same for an unbuilt update, which also goes through the worktree
+/// lock check.
+#[test]
+fn an_unbuilt_update_on_another_main_branch_survives_a_restart() {
+    let (worker, _log, _s) = checked_on("e2e-trunk-restore-unbuilt", "trunk");
+    let before = pending_of(&worker);
+    let (mut worker, log) = restart(&worker);
+
+    worker.restore();
+
+    assert_eq!(take(&log), vec![Seen::State("UpdatesAvailable")]);
+    assert_eq!(pending_of(&worker), before);
+}
+
+/// A re-check of the same update after a restart goes through
+/// `restore_worktree_lock`: on another main branch it must still say
+/// "unchanged" rather than fail or offer the update afresh.
+#[test]
+fn a_re_check_after_a_restart_on_another_main_branch_is_unchanged() {
+    let (worker, _log, _s) = checked_on("e2e-trunk-recheck", "trunk");
+    let before = pending_of(&worker);
+    let (mut worker, log) = restart(&worker);
+    worker.restore();
+    take(&log);
+
+    worker.check(Trigger::Manual);
+
+    assert_eq!(pending_of(&worker), before);
+    assert!(take(&log)
+        .iter()
+        .any(|s| matches!(s, Seen::Info(t, _) if t == "No new changes")));
+}
+
+/// A scheduled check that hits the API rate limit puts a pending update back
+/// through `restore_worktree_lock`. On another main branch that must still
+/// find the branch, or the update is silently discarded.
+#[test]
+fn a_rate_limited_check_keeps_a_pending_update_on_another_main_branch() {
+    let (mut worker, _log, s) = checked_on("e2e-trunk-rate-limit", "trunk");
+    let before = pending_of(&worker);
+    s.knob(
+        "update.fail",
+        "error: unable to download: HTTP error 403 (API rate limit exceeded)\n",
+    );
+
+    worker.check(Trigger::Scheduled);
+
+    assert_eq!(pending_of(&worker), before);
+    assert!(worker.cfg.state_file().exists());
 }
