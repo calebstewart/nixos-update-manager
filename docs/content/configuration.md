@@ -335,7 +335,7 @@ icons = {
   upToDate = "#15803d";
   updatesAvailable = "#d97706";
   applying = "#7c3aed";
-  building = "#0e7490";
+  building = "#0369a1";
   error = "#dc2626";
   blocked = "#c2410c";
   menu = "#cdd6f4";     # the menu glyphs, bare, which take no meaning from hue
@@ -361,7 +361,7 @@ falls back to on its own. To render the icons yourself:
 ```nix
 iconPackage = pkgs.nixos-update-manager-icons.override {
   error = "#b91c1c";
-  building = "#0369a1";
+  building = "#0e7490";
 };
 ```
 

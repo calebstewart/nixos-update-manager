@@ -232,7 +232,7 @@ so it has to carry white), and can be changed without rebuilding the daemon:
 ```nix
 pkgs.nixos-update-manager-icons.override {
   error = "#b91c1c";
-  building = "#0369a1";
+  building = "#0e7490";
 }
 ```
 

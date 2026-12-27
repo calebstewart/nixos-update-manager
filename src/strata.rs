@@ -414,8 +414,10 @@ const ARROW: &str = "M12 3v11M6.5 10l5.5 5.5 5.5-5.5";
 /// The arrow with the tray's solid arrowhead, as an outline.
 const ARROW_SOLID: &str = "M12 3v7M6.5 10h11L12 15.5Z";
 const BASELINE: &str = "M4.5 20.5h15";
-/// checking.svg's three dashes, over the baseline's round-capped extent.
-const BASELINE_DASHED: &str = "M3.3 20.5h4.2m2.4 0h4.2m2.4 0h4.2";
+/// checking.svg's three dashes. Strata strokes them with round caps, so they
+/// span the solid baseline's own 4.5-19.5 and the gaps are wide enough to
+/// survive the caps.
+const BASELINE_DASHED: &str = "M4.5 20.5h3m3 0h3m3 0h3";
 /// The gap under the tip: the arrow cannot land.
 const BASELINE_GAPPED: &str = "M4.5 20.5h4M15.5 20.5h4";
 /// error.svg: an exclamation landing on the baseline in place of the arrow.

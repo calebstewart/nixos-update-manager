@@ -30,7 +30,7 @@
   upToDate ? "#15803d",
   updatesAvailable ? "#d97706",
   applying ? "#7c3aed",
-  building ? "#0e7490",
+  building ? "#0369a1",
   error ? "#dc2626",
   blocked ? "#c2410c",
 

@@ -640,7 +640,7 @@ bare glyph. State is carried by three channels:
 
 | Channel | Values |
 |---|---|
-| tile colour | one per state -- cool while the daemon works (checking blue, building cyan, applying violet), warm when it is the user's turn (decide amber, fix the checkout orange, broke red), slate and green at rest. Teal is the mark's alone. |
+| tile colour | one per state -- cool while the daemon works (checking blue, building sky, applying violet), warm when it is the user's turn (decide amber, fix the checkout orange, broke red), slate and green at rest. Teal is the mark's alone. |
 | arrowhead | stroked chevron (settled) / solid (wants attention, or data moving): the same triangle filled *and* stroked, so under the round join it has exactly the chevron's footprint |
 | baseline | solid (settled) / three butt dashes `3.2 1.9` over the round-capped extent `x 5.3-18.7` (busy) / gapped under the tip (blocked: the arrow cannot land) / track at 35 % with a solid segment growing left to right (building) |
 
