@@ -7,9 +7,13 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Bumped whenever [`ReviewRequest`] changes shape. A home activation can leave
-/// an old daemon running against a new dialog binary until the unit restarts,
-/// so the dialog checks this rather than misparsing.
+/// Bumped whenever [`ReviewRequest`] changes shape in a way the other side
+/// would misrender. A home activation can leave an old daemon running against
+/// a new dialog binary until the unit restarts, so the dialog checks this
+/// rather than misparsing. A field the dialog can do without -- one that is
+/// `#[serde(default)]` and only *adds* to what is shown, like
+/// `restart_needed` -- does not bump it: the check is for equality, so a bump
+/// would turn away a dialog that would have rendered the request correctly.
 pub const PROTOCOL_VERSION: u32 = 2;
 
 /// What an apply should cover. Only the variants that touch the OS need
@@ -316,6 +320,13 @@ pub struct ReviewRequest {
     /// is built. Never carries a size.
     #[serde(default)]
     pub roots: Vec<PackageChange>,
+    /// The built system boots a different kernel, initrd or set of kernel
+    /// modules than the running one, so its system half only finishes after
+    /// a restart. Drives the dialog's banner and nothing else: the default
+    /// mode moves through `modes` (the daemon puts `HomeAndBoot` first), so a
+    /// dialog that predates this field still defaults to the right thing.
+    #[serde(default)]
+    pub restart_needed: bool,
 }
 
 /// What the dialog prints on stdout, as one line of JSON -- or nothing at all
@@ -381,6 +392,38 @@ mod tests {
         assert!(!request.built);
         assert!(request.plan.is_none());
         assert!(request.roots.is_empty());
+        assert!(!request.restart_needed);
+    }
+
+    /// `restart_needed` is additive: a request from a daemon that predates it
+    /// parses as needing no restart, and the spelling the daemon writes is
+    /// pinned like the rest of the contract.
+    #[test]
+    fn restart_needed_is_spelled_and_defaulted() {
+        let request = ReviewRequest {
+            version: PROTOCOL_VERSION,
+            host: "h".into(),
+            summary: Summary {
+                total: Counts::default(),
+                system: Counts::default(),
+                home: Counts::default(),
+            },
+            packages: Vec::new(),
+            inputs: Vec::new(),
+            modes: vec![ApplyMode::HomeAndBoot, ApplyMode::Full],
+            built: true,
+            plan: None,
+            roots: Vec::new(),
+            restart_needed: true,
+        };
+        let json: serde_json::Value = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["restart_needed"], serde_json::Value::Bool(true));
+        assert_eq!(json["modes"][0], "home-and-boot");
+
+        let mut without = json.clone();
+        without.as_object_mut().unwrap().remove("restart_needed");
+        let parsed: ReviewRequest = serde_json::from_value(without).unwrap();
+        assert!(!parsed.restart_needed);
     }
 
     #[test]

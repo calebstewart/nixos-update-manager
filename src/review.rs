@@ -170,6 +170,7 @@ mod tests {
             built: true,
             plan: None,
             roots: Vec::new(),
+            restart_needed: false,
         }
     }
 

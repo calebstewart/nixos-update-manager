@@ -84,6 +84,12 @@ pub struct PendingUpdate {
     /// itself, whose lock is uncommitted on top of `main_rev`.
     #[serde(default)]
     pub adopted: Option<String>,
+    /// The built system's `kernel`, `initrd` or `kernel-modules` differ from
+    /// what `/run/booted-system` booted, so its system half only finishes
+    /// after a restart (#14). Compared once, when the build finishes; always
+    /// false for an unbuilt update, which has no system to compare yet.
+    #[serde(default)]
+    pub restart_needed: bool,
 }
 
 impl PendingUpdate {
@@ -103,11 +109,40 @@ impl PendingUpdate {
             summary: self.summary.clone(),
             packages: self.packages.clone(),
             inputs: self.inputs.clone(),
-            modes: ApplyMode::MENU_ORDER.to_vec(),
+            modes: self.apply_modes(&ApplyMode::MENU_ORDER),
             built: self.built(),
             plan: self.plan,
             roots: self.roots.clone(),
+            restart_needed: self.needs_restart(),
         }
+    }
+
+    /// Whether the built update is known to need a restart. An unbuilt one
+    /// cannot know yet.
+    pub fn needs_restart(&self) -> bool {
+        self.built() && self.restart_needed
+    }
+
+    /// The one-click apply: what the notification's button, and the first
+    /// entry of every apply list, does. An update that changes the kernel
+    /// defaults to staging the system for the next boot rather than
+    /// activating one whose modules the running kernel cannot load.
+    pub fn default_mode(&self) -> ApplyMode {
+        if self.needs_restart() {
+            ApplyMode::HomeAndBoot
+        } else {
+            ApplyMode::Full
+        }
+    }
+
+    /// `order` -- a surface's own list of the modes -- with
+    /// [`PendingUpdate::default_mode`] moved to the front and the rest left
+    /// as they were, so the full switch stays one click away.
+    pub fn apply_modes(&self, order: &[ApplyMode]) -> Vec<ApplyMode> {
+        let default = self.default_mode();
+        std::iter::once(default)
+            .chain(order.iter().copied().filter(|m| *m != default))
+            .collect()
     }
 
     /// The menu's one-line status.
@@ -115,6 +150,9 @@ impl PendingUpdate {
         let mut line = self.summary.short();
         if self.baseline_differs() {
             line.push_str(" \u{00b7} includes other changes");
+        }
+        if self.needs_restart() {
+            line.push_str(" \u{00b7} needs restart");
         }
         if !self.built() {
             line.push_str(" \u{00b7} not built");
@@ -300,6 +338,7 @@ mod tests {
         assert!(pending.plan.is_none());
         assert!(pending.baseline.is_none());
         assert!(pending.adopted.is_none());
+        assert!(!pending.restart_needed);
     }
 
     fn with_baseline(differs: Vec<Scope>) -> PendingUpdate {
@@ -323,6 +362,7 @@ mod tests {
                 differs,
             }),
             adopted: None,
+            restart_needed: false,
         }
     }
 
@@ -387,11 +427,59 @@ mod tests {
             plan: None,
             baseline: None,
             adopted: None,
+            restart_needed: false,
         };
         let request = pending.review_request("host");
         assert_eq!(request.version, PROTOCOL_VERSION);
         assert_eq!(request.modes, ApplyMode::MENU_ORDER.to_vec());
         assert!(request.built);
+        assert!(!request.restart_needed);
+    }
+
+    /// The kernel changes: every surface's first apply entry, the dialog's
+    /// default included, becomes `HomeAndBoot`, and the status says why.
+    #[test]
+    fn an_update_that_needs_a_restart_defaults_to_the_next_boot() {
+        let mut pending = with_baseline(vec![Scope::System]);
+        pending.system_path = Some("/nix/store/aaa".into());
+        pending.home_path = Some("/nix/store/bbb".into());
+        pending.restart_needed = true;
+
+        let request = pending.review_request("host");
+        assert!(request.restart_needed);
+        assert_eq!(
+            request.modes,
+            vec![
+                ApplyMode::HomeAndBoot,
+                ApplyMode::Full,
+                ApplyMode::SystemOnly,
+                ApplyMode::HomeOnly,
+            ]
+        );
+        assert_eq!(pending.default_mode(), ApplyMode::HomeAndBoot);
+        assert_eq!(
+            pending.status_line(),
+            "Lock updated, no package changes \u{00b7} includes other changes \u{00b7} needs restart"
+        );
+
+        // Same kernel: nothing moves and nothing is said.
+        pending.restart_needed = false;
+        assert_eq!(pending.default_mode(), ApplyMode::Full);
+        assert_eq!(
+            pending.apply_modes(&ApplyMode::MENU_ORDER),
+            ApplyMode::MENU_ORDER.to_vec()
+        );
+        assert!(!pending.status_line().contains("restart"));
+    }
+
+    /// An unbuilt update cannot know yet, whatever a stale field says.
+    #[test]
+    fn an_unbuilt_update_never_claims_a_restart() {
+        let mut pending = with_baseline(Vec::new());
+        pending.restart_needed = true;
+        assert!(!pending.needs_restart());
+        assert_eq!(pending.default_mode(), ApplyMode::Full);
+        assert!(!pending.status_line().contains("restart"));
     }
 
     fn progress(paths_done: u64, drvs_done: u64) -> Progress {

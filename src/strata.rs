@@ -86,6 +86,9 @@ pub struct View {
     /// The last `UpToDate`'s time, remembered so Checking and the Check row
     /// can still say when the last check was.
     pub last_checked: Option<String>,
+    /// The system profile waits on a restart (#14). Shown on the settled
+    /// states; a pending update's own text wins over it.
+    pub restart_pending: bool,
 }
 
 impl View {
@@ -96,6 +99,7 @@ impl View {
             report_available,
             review_available,
             last_checked: None,
+            restart_pending: false,
         }
     }
 
@@ -133,7 +137,8 @@ pub enum Target {
     Cancel,
 }
 
-/// The tray's submenu order.
+/// The tile's own order for the apply rows, before the update's default is
+/// moved to the top.
 const APPLY_ORDER: [ApplyMode; 4] = [
     ApplyMode::Full,
     ApplyMode::HomeAndBoot,
@@ -228,7 +233,12 @@ pub fn rows(view: &View) -> Vec<Row> {
                 rows.push(Row::Review);
             }
             if pending.built() {
-                rows.extend(APPLY_ORDER.map(Row::Apply));
+                rows.extend(
+                    pending
+                        .apply_modes(&APPLY_ORDER)
+                        .into_iter()
+                        .map(Row::Apply),
+                );
             } else {
                 rows.push(Row::Build);
             }
@@ -269,6 +279,10 @@ pub fn render(view: &View) -> Tile {
 /// The large line and the one under it.
 fn text(view: &View) -> (String, String) {
     match &view.state {
+        // The value is the large line, so that is where the restart goes.
+        State::Idle if view.restart_pending => {
+            ("Restart pending".into(), "Open to check for updates".into())
+        }
         State::Idle => ("Not checked yet".into(), "Open to check for updates".into()),
         State::Checking => (
             "Checking\u{2026}".into(),
@@ -276,6 +290,10 @@ fn text(view: &View) -> (String, String) {
                 .as_ref()
                 .map(|t| format!("Last checked {t}"))
                 .unwrap_or_default(),
+        ),
+        State::UpToDate { checked_at } if view.restart_pending => (
+            "Restart pending".into(),
+            format!("Up to date \u{00b7} checked {checked_at}"),
         ),
         State::UpToDate { checked_at } => ("Up to date".into(), format!("Checked {checked_at}")),
         State::UpdatesAvailable(p) => (packages(p), pending_detail(view, p)),
@@ -312,6 +330,8 @@ fn pending_detail(view: &View, p: &PendingUpdate) -> String {
         // A failed build or apply leaves the update pending; the rows have
         // already traded Build/Apply for the report, so say why.
         "The last build or apply failed".to_string()
+    } else if p.needs_restart() {
+        "Built \u{00b7} needs a restart".to_string()
     } else if p.built() {
         "Built \u{00b7} ready to apply".to_string()
     } else {
@@ -684,6 +704,7 @@ impl<B: TileBus> Controller<B> {
 enum Event {
     State(State),
     HasError(bool),
+    RestartPending(bool),
     Owner(Option<String>),
     Signal(Option<String>, Signal),
     Shutdown(Sender<()>),
@@ -710,6 +731,10 @@ impl Ui for StrataUi {
 
     fn set_has_error(&self, has_error: bool) {
         let _ = self.tx.send(Event::HasError(has_error));
+    }
+
+    fn set_restart_pending(&self, restart_pending: bool) {
+        let _ = self.tx.send(Event::RestartPending(restart_pending));
     }
 
     fn shutdown(&self) {
@@ -751,6 +776,7 @@ impl Fallback {
                 let handle = (self.factory)();
                 handle.set_state(view.state.clone());
                 handle.set_has_error(view.has_error);
+                handle.set_restart_pending(view.restart_pending);
                 self.handle = Some(handle);
             }
             (false, Some(handle)) => {
@@ -803,6 +829,12 @@ fn run(
                         tray.set_has_error(has_error);
                     }
                 }
+                Event::RestartPending(restart_pending) => {
+                    controller.view.restart_pending = restart_pending;
+                    if let Some(tray) = &fallback.handle {
+                        tray.set_restart_pending(restart_pending);
+                    }
+                }
                 Event::Owner(owner) => controller.owner_changed(owner, now),
                 Event::Signal(sender, signal) => controller.signal(sender.as_deref(), signal),
                 Event::Shutdown(done) => {
@@ -828,6 +860,7 @@ fn tray_only(rx: Receiver<Event>, mut view: View, mut fallback: Fallback) {
                 tray.set_state(state);
             }
             Event::HasError(has_error) => tray.set_has_error(has_error),
+            Event::RestartPending(restart_pending) => tray.set_restart_pending(restart_pending),
             Event::Shutdown(done) => {
                 fallback.reconcile(false, &view);
                 let _ = done.send(());
@@ -1043,6 +1076,7 @@ mod tests {
             }),
             baseline: None,
             adopted: None,
+            restart_needed: false,
         }
     }
 
@@ -1177,11 +1211,55 @@ mod tests {
     }
 
     #[test]
+    fn a_kernel_change_reads_as_a_restart_and_defaults_to_the_next_boot() {
+        let mut p = pending(true);
+        p.restart_needed = true;
+        let v = view(State::UpdatesAvailable(p));
+        assert_eq!(render(&v).detail, "Built \u{00b7} needs a restart");
+        assert_eq!(
+            ids(&v),
+            [
+                "review",
+                "apply-home-boot",
+                "apply-full",
+                "apply-home",
+                "apply-system",
+                "check"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pending_restart_takes_the_value_of_a_settled_tile() {
+        let mut v = view(State::UpToDate {
+            checked_at: "14:02".into(),
+        });
+        v.restart_pending = true;
+        let tile = render(&v);
+        assert_eq!(
+            (tile.value.as_str(), tile.detail.as_str()),
+            ("Restart pending", "Up to date \u{00b7} checked 14:02")
+        );
+        v.set_state(State::Idle);
+        assert_eq!(render(&v).value, "Restart pending");
+
+        // A pending update's own text wins.
+        v.set_state(State::UpdatesAvailable(pending(true)));
+        assert_eq!(render(&v).value, "12 packages");
+        assert_eq!(render(&v).detail, "Built \u{00b7} ready to apply");
+    }
+
+    #[test]
     fn every_state_stays_within_strata_limits() {
         for state in every_state() {
-            for has_error in [false, true] {
+            for (has_error, restart) in [(false, false), (true, false), (false, true), (true, true)]
+            {
                 let mut v = view(state.clone());
                 v.has_error = has_error;
+                v.restart_pending = restart;
+                if let State::UpdatesAvailable(p) = &mut v.state {
+                    p.restart_needed = restart;
+                }
                 let tile = render(&v);
                 assert!(tile.value.chars().count() <= VALUE_MAX, "{tile:?}");
                 assert!(tile.detail.chars().count() <= DETAIL_MAX, "{tile:?}");

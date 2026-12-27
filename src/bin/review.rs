@@ -187,6 +187,17 @@ fn build(app: &adw::Application, request: &ReviewRequest) {
         };
         view.add_top_bar(&adw::Banner::builder().title(text).revealed(true).build());
     }
+    // After it, the slot says whether the update only finishes after a
+    // restart (#14). The default mode has already moved to match: the
+    // daemon put `HomeAndBoot` first in `modes`.
+    if request.built && request.restart_needed {
+        view.add_top_bar(
+            &adw::Banner::builder()
+                .title("This update changes the kernel. It finishes after a restart.")
+                .revealed(true)
+                .build(),
+        );
+    }
 
     let group = adw::PreferencesGroup::new();
     let mut sections = Vec::new();
