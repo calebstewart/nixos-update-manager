@@ -85,6 +85,10 @@ pub struct View {
     pub report_available: bool,
     /// False when no review dialog was found: no Review row, as in the tray.
     pub review_available: bool,
+    /// False when "Troubleshoot with Claude" has nowhere to open: no hosted
+    /// agent (not the Strata frontend) and no terminal. Always true for the
+    /// tile; the palette, which also runs on the tray frontend, can be false.
+    pub claude_available: bool,
     /// The last `UpToDate`'s time, remembered so Checking and the Check row
     /// can still say when the last check was.
     pub last_checked: Option<String>,
@@ -100,6 +104,7 @@ impl View {
             has_error: false,
             report_available,
             review_available,
+            claude_available: true,
             last_checked: None,
             restart_pending: false,
         }
@@ -228,7 +233,9 @@ pub fn rows(view: &View) -> Vec<Row> {
             if view.report_available {
                 rows.push(Row::Report);
             }
-            rows.push(Row::Troubleshoot);
+            if view.claude_available {
+                rows.push(Row::Troubleshoot);
+            }
         }
         State::UpdatesAvailable(pending) => {
             if view.review_available {

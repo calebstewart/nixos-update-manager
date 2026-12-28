@@ -557,8 +557,13 @@ Things that are the way they are on purpose:
   rather than sent `enabled: false`, as on the tile. Progress is not in the set
   (the tile shows it), so a build sends one `SetCommands` at its start and one
   at its end; sends are diffed and at most one per 100 ms. An empty first set
-  is not sent, so the approval card names real commands. A stale `Invoked` is
-  dropped. "Review changes" has no "…": in the palette that means a view.
+  is not sent, so the approval card names real commands. A failed
+  `SetCommands` (a strata-core that took the name but is not serving yet) is
+  retried after 5 s rather than counted as sent. An `Invoked` counts only for
+  an id in the registered set, so the tile's `apply-*` ids can never apply
+  without the view. "Review changes" has no "…": in the palette that means a
+  view. The palette also runs on the tray frontend, where Claude opens in the
+  terminal, so its `View` has `claude_available` false there without one.
 - **Apply is a view item with `confirm`, never a one-Enter command.** The
   palette ranks by habit, so a flat Apply would become the first row after a
   letter or two. The view lists `apply_items` (the tile's apply rows, default
@@ -580,7 +585,9 @@ Things that are the way they are on purpose:
   `programs.strata.permissions.commands`, for the same reason it never names
   the tile. `denied` stops all `SetCommands` until it is forgotten or
   strata-core restarts. The Inbox mutex is never held across a D-Bus call, so
-  the worker cannot wait on Strata.
+  the worker cannot wait on Strata, and palette calls time out after 1 s,
+  because they block the thread that also drives the tile and the control
+  interface.
 
 ## Control interface
 

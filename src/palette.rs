@@ -72,6 +72,11 @@ const DEFAULT_TAG: &str = "default";
 
 /// Strata publishes at most ten changes a second.
 const UPDATE_GAP: Duration = Duration::from_millis(100);
+/// How long a failed `SetCommands` waits before it is tried again.
+const RETRY_GAP: Duration = Duration::from_secs(5);
+/// Every call to Strata blocks the thread that also drives the tile and the
+/// control interface; keep a hung strata-core from stalling them for long.
+const CALL_TIMEOUT: Duration = Duration::from_secs(1);
 
 // ---------------------------------------------------------------------------
 // What the palette shows
@@ -248,6 +253,8 @@ pub struct Controller {
     /// What this owner was last sent; None when it has nothing of ours.
     sent: Option<Vec<PaletteCommand>>,
     last_sent: Option<Instant>,
+    /// After a failed `SetCommands`, nothing is sent before this.
+    retry_at: Option<Instant>,
     /// The "Apply update" view while it is open, and the items it shows.
     open: Option<(String, Vec<ApplyItem>)>,
 }
@@ -262,6 +269,7 @@ impl Controller {
             approval: Approval::Unknown,
             sent: None,
             last_sent: None,
+            retry_at: None,
             open: None,
         }
     }
@@ -272,6 +280,7 @@ impl Controller {
         self.approval = Approval::Unknown;
         self.sent = None;
         self.last_sent = None;
+        self.retry_at = None;
         self.open = None;
     }
 
@@ -281,9 +290,12 @@ impl Controller {
         if self.owner.is_none() || self.approval == Approval::Denied {
             return;
         }
-        if self.last_sent.is_some_and(|at| now - at < UPDATE_GAP) {
+        if self.last_sent.is_some_and(|at| now - at < UPDATE_GAP)
+            || self.retry_at.is_some_and(|at| now < at)
+        {
             return;
         }
+        self.retry_at = None;
         let commands = commands(&self.view);
         let changed = match &self.sent {
             Some(sent) => *sent != commands,
@@ -297,8 +309,13 @@ impl Controller {
                     log::info!("palette: {} commands set, {approval}", commands.len());
                     self.approval = Approval::parse(&approval);
                 }
-                // Not retried: the next change sends the set again.
-                Err(err) => log::warn!("palette: setting the commands failed: {err}"),
+                Err(err) => {
+                    // Strata may not be serving yet right after it took the
+                    // name: keep what it last had and try again later.
+                    log::warn!("palette: setting the commands failed: {err}");
+                    self.retry_at = Some(now + RETRY_GAP);
+                    return;
+                }
             }
             self.sent = Some(commands);
             self.last_sent = Some(now);
@@ -365,9 +382,12 @@ impl Controller {
             }
             return;
         }
+        // Only what was registered: the tile's own ids for the apply modes
+        // (`apply-full`, ...) must never apply without the view's confirm.
+        let registered = commands(&self.view).iter().any(|c| c.id == id);
         let Some(row) = strata::rows(&self.view)
             .into_iter()
-            .find(|r| *r != Row::Check && r.id() == id)
+            .find(|r| registered && !matches!(r, Row::Check | Row::Apply(_)) && r.id() == id)
         else {
             log::info!("palette: dropping {id:?}, not a command now");
             return;
@@ -594,7 +614,7 @@ impl DbusCommands<'_> {
         args: A,
     ) -> Result<R, String> {
         self.conn
-            .with_proxy(NAME, PATH, Duration::from_secs(5))
+            .with_proxy(NAME, PATH, CALL_TIMEOUT)
             .method_call(INTERFACE, member, args)
             .map_err(|e| {
                 let name = e.name().unwrap_or_default();
@@ -768,6 +788,9 @@ mod tests {
         assert_eq!(ids(&failed), ["report", "troubleshoot"]);
         failed.report_available = false;
         assert_eq!(ids(&failed), ["troubleshoot"]);
+        // The tray frontend with no terminal: Claude has nowhere to open.
+        failed.claude_available = false;
+        assert!(ids(&failed).is_empty());
         let mut no_dialog = view(State::UpdatesAvailable(pending(false, false)));
         no_dialog.review_available = false;
         assert_eq!(ids(&no_dialog), ["build"]);
@@ -837,12 +860,16 @@ mod tests {
     struct Fake {
         calls: Vec<String>,
         approval: String,
+        fail: bool,
     }
 
     impl CommandsBus for Fake {
         fn set_commands(&mut self, commands: &[PaletteCommand]) -> Result<String, String> {
             let ids: Vec<_> = commands.iter().map(|c| c.id).collect();
             self.calls.push(format!("set {}", ids.join(",")));
+            if self.fail {
+                return Err("UnknownObject".into());
+            }
             Ok(self.approval.clone())
         }
         fn open_view(&mut self, token: &str, items: &[ApplyItem]) -> Result<String, String> {
@@ -897,6 +924,41 @@ mod tests {
         c.view.set_state(State::Applying);
         c.flush(&mut bus, t + UPDATE_GAP * 4);
         assert_eq!(bus.calls[2], "set ");
+    }
+
+    #[test]
+    fn a_failed_set_is_tried_again_after_a_while() {
+        let (mut c, mut bus, _rx, t) = controller(State::UpdatesAvailable(pending(false, false)));
+        bus.fail = true;
+        c.flush(&mut bus, t);
+        bus.fail = false;
+        c.flush(&mut bus, t + UPDATE_GAP);
+        assert_eq!(bus.calls, ["set review,build"], "not before the retry gap");
+        c.flush(&mut bus, t + RETRY_GAP);
+        assert_eq!(bus.calls, ["set review,build", "set review,build"]);
+    }
+
+    #[test]
+    fn the_tiles_apply_ids_never_apply_without_the_view() {
+        let (mut c, mut bus, rx, _) = controller(State::UpdatesAvailable(pending(true, false)));
+        for id in [
+            "apply-full",
+            "apply-home-boot",
+            "apply-home",
+            "apply-system",
+            "check",
+        ] {
+            c.signal(
+                &mut bus,
+                Some(STRATA),
+                Signal::Invoked {
+                    command: id.into(),
+                    token: String::new(),
+                },
+            );
+        }
+        assert!(rx.try_recv().is_err());
+        assert!(bus.calls.iter().all(|c| !c.starts_with("open")));
     }
 
     #[test]

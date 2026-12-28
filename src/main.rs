@@ -122,11 +122,13 @@ fn main() -> Result<()> {
     let (control_ui, control) = control::new(tx.clone());
     // Strata's palette commands (#42), on the same connection as the control
     // interface, on both frontends: with no Strata running they send nothing.
-    let (palette_ui, palette) = palette::new(
-        tx.clone(),
-        canceller.clone(),
-        strata::View::new(troubleshoot_available, review_dialog.is_some()),
-    );
+    let palette_view = strata::View {
+        // On the tray frontend Claude opens in the terminal too, so without
+        // one it is not offered, as in the tray menu.
+        claude_available: cfg.frontend.is_strata() || troubleshoot_available,
+        ..strata::View::new(troubleshoot_available, review_dialog.is_some())
+    };
+    let (palette_ui, palette) = palette::new(tx.clone(), canceller.clone(), palette_view);
     let frontend: Box<dyn ui::Ui> = if cfg.frontend.is_strata() {
         log::info!(
             "frontend: Strata tile {}/{}",
