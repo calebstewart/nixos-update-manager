@@ -1389,6 +1389,105 @@ main {
   max-width: 26rem;
 }
 
+/* Strata palette (after the tile) ------------------------------------------ */
+.pa-glass {
+  width: 100%;
+  max-width: 440px;
+  border-radius: 16px;
+  overflow: hidden;
+  background: rgba(30, 30, 46, 0.9);
+  border: 1px solid rgba(180, 190, 254, 0.14);
+  box-shadow: 0 14px 38px rgba(0, 0, 0, 0.45);
+}
+
+.pa-in {
+  padding: 11px 16px;
+  font-size: 14px;
+  border-bottom: 1px solid rgba(180, 190, 254, 0.12);
+}
+
+.pa-ph {
+  color: #6c7086;
+}
+
+.pa-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-left: 3px solid #cba6f7;
+  background: rgba(203, 166, 247, 0.07);
+  font-size: 12px;
+  color: #bac2de;
+}
+
+.pa-crumb {
+  color: #7f849c;
+}
+
+.pa-av {
+  margin-left: auto;
+  font: 10px var(--font-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #7f849c;
+}
+
+.pa-rows {
+  padding: 6px;
+}
+
+.pa-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.pa-row.hot {
+  background: rgba(137, 180, 250, 0.16);
+}
+
+.pa-row.confirm {
+  background: rgba(249, 226, 175, 0.08);
+  box-shadow: inset 0 0 0 1.5px #f9e2af;
+}
+
+.pa-l {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pa-row em {
+  font: 11px var(--font-mono);
+  font-style: normal;
+  color: #7f849c;
+}
+
+.pa-tag {
+  margin-left: 8px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font: 10px var(--font-mono);
+  background: rgba(137, 180, 250, 0.18);
+  color: #89b4fa;
+}
+
+.pa-again {
+  font: 11px var(--font-mono);
+  color: #f9e2af;
+}
+
+.mock-palette {
+  max-width: 32rem;
+}
+
 /* Terminal ----------------------------------------------------------------- */
 .term {
   border-radius: 10px;

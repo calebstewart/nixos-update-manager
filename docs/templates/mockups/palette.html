@@ -1,0 +1,39 @@
+{#
+  Strata's command palette (Mod+Space) with the daemon's rows (src/palette.rs
+  and the desktop action in nix/hm-module.nix). "NixOS Updates" is the hidden
+  desktop entry's Name, which Strata puts before every row. Labels and hints
+  are `commands()`'s, the view's items `apply_items()`'s; the example update's
+  numbers (12 packages, 412.0 MiB, 2 to build). Drawn after the tile, in
+  Strata's Catppuccin Mocha.
+
+  state: search (an unbuilt update, "upd" typed) | apply (the Apply update
+  view of a built kernel update, its default mode waiting for a second Enter)
+#}
+{% component palette(state) -%}
+<figure class="mock mock-palette" role="img" aria-label="Mock-up: Strata's command palette
+  {%- if state == "apply" %} in the Apply update view, asking for a second Enter
+  {%- else %} listing the daemon's commands for an unbuilt update
+  {%- endif %}">
+  <div class="desk desk-center">
+    <div class="pa-glass">
+      {%- if state == "apply" %}
+      <div class="pa-bar"><svg class="glyph" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><rect x="1" y="1" width="22" height="22" rx="5.5" fill="#0f766e"/><g fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5.5v8"/><path d="m8 10.5 4 4 4-4"/><path d="M6.5 18h11"/></g></svg>NixOS Updates<span class="pa-crumb">› Apply update</span><span class="pa-av">app view</span></div>
+      <div class="pa-in pa-ph">Search NixOS Updates…</div>
+      <div class="pa-rows">
+        <div class="pa-row confirm"><span class="pa-l">Home now, system on next boot<span class="pa-tag">default</span></span><em>boot</em><span class="pa-again">Enter again</span></div>
+        <div class="pa-row"><span class="pa-l">System + home now</span><em>switch</em></div>
+        <div class="pa-row"><span class="pa-l">Home only</span></div>
+        <div class="pa-row"><span class="pa-l">System only</span></div>
+      </div>
+      {%- else %}
+      <div class="pa-in">upd</div>
+      <div class="pa-rows">
+        <div class="pa-row hot"><svg class="glyph" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><rect x="1" y="1" width="22" height="22" rx="5.5" fill="#0f766e"/><g fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5.5v8"/><path d="m8 10.5 4 4 4-4"/><path d="M6.5 18h11"/></g></svg><span class="pa-l">NixOS Updates: Build update</span><em>412.0 MiB · 2 to build</em></div>
+        <div class="pa-row"><svg class="glyph" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><rect x="1" y="1" width="22" height="22" rx="5.5" fill="#0f766e"/><g fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5.5v8"/><path d="m8 10.5 4 4 4-4"/><path d="M6.5 18h11"/></g></svg><span class="pa-l">NixOS Updates: Review changes</span><em>12 packages</em></div>
+        <div class="pa-row">{{ <glyph name="search" size={18} /> }}<span class="pa-l">NixOS Updates: Check for updates</span></div>
+      </div>
+      {%- endif %}
+    </div>
+  </div>
+</figure>
+{%- endcomponent palette %}

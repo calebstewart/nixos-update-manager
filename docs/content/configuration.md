@@ -269,6 +269,41 @@ restart of Strata does not bring the tray item up. When the tile is approved
 later (Strata starts, or you allow it from the palette's Permissions mode), the
 tile takes over again and the tray item goes away.
 
+### The palette
+
+Strata's palette (`Mod+Space`) offers the daemon's commands too, in two ways.
+
+*Check for updates* is a desktop action of the hidden desktop entry the module
+installs, so the palette lists it as "NixOS Updates: Check for updates" with
+nothing to approve. It runs `nixos-update-manager check` against the running
+daemon (see [Scripting](@/control.md)).
+
+Everything else follows the daemon's state, like the tile's rows: *Build
+update* (with the download and the number of local builds), *Review changes*,
+*Cancel build*, the failure report entries, and *Apply update…*. These are
+added by the running daemon, on either frontend, so they disappear when they
+cannot do anything and come back when they can.
+
+{{ <palette state="search" /> }}
+
+The first time, Strata asks on a card whether to add the daemon's commands to
+the palette. The module does not answer for you. To allow them in Nix:
+
+```nix
+programs.strata.permissions.commands."art.calebstew.NixOSUpdateManager" = true;
+```
+
+*Apply update…* is never one keystroke. It opens a list of the update's apply
+modes, its default first, and each mode asks for a second `Enter`. The system
+half still asks for your password as usual.
+
+{{ <palette state="apply" /> }}
+
+To leave *Check for updates* out of the palette, add
+`"art.calebstew.NixOSUpdateManager"` to `programs.strata.palette.hideActions`.
+To drop the other commands, deny the card, or deny them later from the
+palette's *Permissions…*.
+
 ## Troubleshooting entries
 
 When a check, build or apply fails, the menu and the error notification grow

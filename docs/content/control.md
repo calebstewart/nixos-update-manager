@@ -10,6 +10,10 @@ action, or a terminal. Applying is not among them. It changes the running
 system and asks for a password, so it stays behind a click on the tray, the
 Strata tile, the notification or the review window.
 
+The home module's desktop entry uses `check` for its one desktop action, so
+Strata's palette offers "NixOS Updates: Check for updates" (see
+[Strata](@/configuration.md#the-palette)).
+
 ## Subcommands
 
 With no subcommand, `nixos-update-manager` is the daemon, as on the
