@@ -551,9 +551,10 @@ fn changed_signal(names: &[&str], props: &Properties) -> Message {
         .append3(INTERFACE, props.to_map(names), Vec::<String>::new())
 }
 
-/// On the tray frontend: a connection of its own, owning [`BUS_NAME`]. A
-/// daemon that cannot have the name runs on without the interface.
-pub fn spawn(server: Server) {
+/// On the tray frontend: a connection of its own, owning [`BUS_NAME`], which
+/// also carries the palette commands. A daemon that cannot have the name runs
+/// on without either.
+pub fn spawn(server: Server, mut palette: crate::palette::Server) {
     std::thread::Builder::new()
         .name("control".into())
         .spawn(move || {
@@ -581,12 +582,14 @@ pub fn spawn(server: Server) {
                 }
             }
             server.attach(&conn);
+            palette.attach(&conn);
             loop {
                 if let Err(err) = conn.process(POLL) {
                     log::warn!("control: reading the bus failed: {err}");
                     std::thread::sleep(POLL);
                 }
                 server.flush(&conn);
+                palette.flush(&conn);
             }
         })
         .expect("spawning the control thread");

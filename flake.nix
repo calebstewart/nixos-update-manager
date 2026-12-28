@@ -177,7 +177,31 @@
                 && cases.on.frontend == "strata"
                 && cases.on.terminal == stubTerminal
                 && cases.on.terminalArgs == [ "-e" ];
+              # The hidden entry carries exactly one action, Check: the palette
+              # commands supply the rest, and Strata lists duplicates twice.
+              entry =
+                (lib.evalModules {
+                  modules = [
+                    homeModule
+                    {
+                      config._module.args.pkgs = pkgs;
+                      options = lib.genAttrs [ "assertions" "home" "xdg" "systemd" ] (
+                        _: lib.mkOption { type = lib.types.anything; }
+                      );
+                      config.services.nixos-update-manager = {
+                        enable = true;
+                        flakePath = "/flake";
+                      };
+                    }
+                  ];
+                }).config.xdg.dataFile."applications/art.calebstew.NixOSUpdateManager.desktop".text;
+              entryOk =
+                lib.hasInfix "\nActions=check;\n" entry
+                && lib.hasInfix "[Desktop Action check]\nName=Check for updates\nExec=" entry
+                && builtins.length (lib.splitString "[Desktop Action " entry) == 2
+                && lib.hasInfix " check\n" entry;
             in
+            assert lib.assertMsg entryOk "hm-module: the desktop entry's actions are not just Check";
             assert lib.assertMsg ok "hm-module: the Strata defaults do not follow programs.strata.enable";
             pkgs.runCommand "nixos-update-manager-hm-module" { } "touch $out";
 

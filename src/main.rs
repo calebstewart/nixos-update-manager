@@ -4,6 +4,7 @@ mod config;
 mod control;
 mod icons;
 mod notify;
+mod palette;
 mod review;
 mod state;
 mod strata;
@@ -24,8 +25,9 @@ use clap::Parser;
 pub use nixos_update_manager::ApplyMode;
 
 /// Requests handled by the worker loop. The tray menu, the Strata tile, the
-/// notification action threads, the review dialog's reader thread and the
-/// control interface (`Check` and `Build` only) only ever send these; all real
+/// notification action threads, the review dialog's reader thread, Strata's
+/// palette commands and the control interface (`Check` and `Build` only) only
+/// ever send these; all real
 /// work happens on the main thread, so a check, a build and an apply can never
 /// overlap.
 ///
@@ -118,6 +120,13 @@ fn main() -> Result<()> {
     // The control interface (#16), on the bus name both frontends own: from
     // the tile's own connection on Strata, from one of its own on the tray.
     let (control_ui, control) = control::new(tx.clone());
+    // Strata's palette commands (#42), on the same connection as the control
+    // interface, on both frontends: with no Strata running they send nothing.
+    let (palette_ui, palette) = palette::new(
+        tx.clone(),
+        canceller.clone(),
+        strata::View::new(troubleshoot_available, review_dialog.is_some()),
+    );
     let frontend: Box<dyn ui::Ui> = if cfg.frontend.is_strata() {
         log::info!(
             "frontend: Strata tile {}/{}",
@@ -130,12 +139,17 @@ fn main() -> Result<()> {
             strata::View::new(troubleshoot_available, review_dialog.is_some()),
             Box::new(start_tray),
             control,
+            palette,
         ))
     } else {
-        control::spawn(control);
+        control::spawn(control, palette);
         Box::new(start_tray())
     };
-    let frontend = Box::new(ui::Fanout(vec![frontend, Box::new(control_ui)]));
+    let frontend = Box::new(ui::Fanout(vec![
+        frontend,
+        Box::new(control_ui),
+        Box::new(palette_ui),
+    ]));
 
     let notifier = notify::Notifier::new(tx.clone(), icons, cfg.frontend.is_strata());
     let reviewer = review_dialog.map(|dialog| review::Reviewer::new(tx, dialog));

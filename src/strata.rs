@@ -31,6 +31,7 @@ use nixos_update_manager::{human_bytes, ApplyMode, BuildPlan};
 
 use crate::cancel::{CancelReason, Canceller};
 use crate::control;
+use crate::palette;
 use crate::state::{PendingUpdate, Progress, State};
 use crate::tray::UpdateTray;
 use crate::ui::Ui;
@@ -317,7 +318,7 @@ fn text(view: &View) -> (String, String) {
     }
 }
 
-fn packages(p: &PendingUpdate) -> String {
+pub(crate) fn packages(p: &PendingUpdate) -> String {
     let t = p.summary.total;
     match t.upgraded + t.added + t.removed {
         0 => "No package changes".into(),
@@ -762,12 +763,13 @@ pub fn spawn(
     view: View,
     tray: TrayFactory,
     control: control::Server,
+    palette: palette::Server,
 ) -> StrataUi {
     let (events, rx) = mpsc::channel();
     let forward = events.clone();
     std::thread::Builder::new()
         .name("strata-tile".into())
-        .spawn(move || run(rx, forward, tx, canceller, view, tray, control))
+        .spawn(move || run(rx, forward, tx, canceller, view, tray, (control, palette)))
         .expect("spawning the strata tile thread");
     StrataUi { tx: events }
 }
@@ -810,7 +812,8 @@ fn run(
     canceller: Canceller,
     view: View,
     factory: TrayFactory,
-    control: control::Server,
+    // What else the connection owning the name serves.
+    (control, mut palette): (control::Server, palette::Server),
 ) {
     let mut fallback = Fallback {
         factory,
@@ -824,10 +827,12 @@ fn run(
             return tray_only(rx, view, fallback);
         }
     };
-    // The control interface has to share this connection: it is the one
-    // that owns the name, and a name belongs to one connection.
+    // The control interface and the palette commands have to share this
+    // connection: it is the one that owns the name, and a name belongs to one
+    // connection.
     if owns_name {
         control.attach(&bus.conn);
+        palette.attach(&bus.conn);
     }
     let mut controller = Controller::new(bus, view, tx, canceller, owner, Instant::now());
     loop {
@@ -836,6 +841,7 @@ fn run(
         }
         if owns_name {
             control.flush(&controller.bus.conn);
+            palette.flush(&controller.bus.conn);
         }
         let now = Instant::now();
         while let Ok(event) = rx.try_recv() {

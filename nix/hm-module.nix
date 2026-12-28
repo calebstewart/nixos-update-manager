@@ -298,6 +298,13 @@ in
     # package's, and putting that store path in the package would make a
     # palette change recompile the crate. `Icon=` is an absolute path, never a
     # theme name: the application mark (icons/app.svg), not a state badge.
+    #
+    # Its one action is Strata's palette row "NixOS Updates: Check for
+    # updates" (#42): a client of the control interface, so it needs no
+    # approval and works on either frontend. Only Check is here, because it is
+    # the one command that always means something; the rest follow the
+    # daemon's state as palette commands (src/palette.rs), and Strata would
+    # list a command and an action of the same name twice.
     xdg.dataFile."applications/art.calebstew.NixOSUpdateManager.desktop".text = ''
       [Desktop Entry]
       Type=Application
@@ -305,6 +312,12 @@ in
       NoDisplay=true
       Exec=${lib.getExe cfg.package}
       Icon=${cfg.iconPackage}/share/icons/hicolor/64x64/apps/nixos-update-app.png
+      Actions=check;
+
+      [Desktop Action check]
+      Name=Check for updates
+      Exec=${lib.getExe cfg.package} check
+      Icon=${cfg.iconPackage}/share/icons/hicolor/64x64/actions/nixos-update-search.png
     '';
 
     systemd.user.services.nixos-update-manager = {

@@ -19,6 +19,7 @@ src/
 ├── ui.rs            # the Ui trait: what the worker pushes to a frontend, and Fanout
 ├── notify.rs        # notify-rust notifications with action buttons; the Notify trait the worker holds
 ├── strata.rs        # the Strata overlay tile frontend (--frontend strata)
+├── palette.rs       # Strata palette commands (Commands1), one more Ui, on both frontends
 ├── control.rs       # art.calebstew.NixOSUpdateManager1 on the session bus: one more Ui
 ├── client.rs        # status / check / build subcommands, clients of control.rs
 ├── icons.rs         # loads the rendered PNGs into SNI pixmaps / dbusmenu icon-data
@@ -50,7 +51,7 @@ docs/                # the documentation site (Zola), deployed to GitHub Pages
 ├── content/         # _index.md (overview), installation.md, configuration.md, control.md (scripting)
 ├── assets/social.svg # the 1280x640 social card (og:image, GitHub social preview)
 ├── templates/       # base, topbar, index (hero), page (3 columns), toc
-│   └── mockups/     # components: tray, notification, dialog, tile, terminal, glyph
+│   └── mockups/     # components: tray, notification, dialog, tile, palette, terminal, glyph
 └── static/style.css # teal/amber palette, light + dark; the mock-ups' own colours
 icons/app.svg        # the application mark: site logo, favicon, README, desktop entry
 .github/workflows/pages.yml   # nix build .#docs -> upload-pages-artifact -> deploy-pages
@@ -534,6 +535,53 @@ Things that are the way they are on purpose:
 - **Notifications are quieter here**: see "Every notification either expires or
   has an owner".
 
+## Strata palette
+
+Strata's palette (`Mod+Space`) gets the daemon's commands from two layers,
+split so that none is offered twice -- Strata merges nothing, and a desktop
+action and a command with the same label would both show as "NixOS Updates:
+Check for updates".
+
+Things that are the way they are on purpose:
+
+- **Check is a desktop action, everything else a command.** The hidden entry
+  has `Actions=check;` with `Exec=<daemon> check`, a client of the control
+  interface: static, nothing to approve, works on either frontend, and Check is
+  the one command that always means something. `src/palette.rs` registers the
+  rest over `art.calebstew.Strata.Commands1` (Strata's
+  `docs/external-commands.md`), and never a `check`. `checks.hm-module`
+  asserts the entry has exactly that one action.
+- **The command set is the tile's rows.** `palette::commands` is
+  `strata::rows` without Check, with the apply rows folded into one
+  `apply` command that `opens` a view. A row that cannot act is left out
+  rather than sent `enabled: false`, as on the tile. Progress is not in the set
+  (the tile shows it), so a build sends one `SetCommands` at its start and one
+  at its end; sends are diffed and at most one per 100 ms. An empty first set
+  is not sent, so the approval card names real commands. A stale `Invoked` is
+  dropped. "Review changes" has no "…": in the palette that means a view.
+- **Apply is a view item with `confirm`, never a one-Enter command.** The
+  palette ranks by habit, so a flat Apply would become the first row after a
+  letter or two. The view lists `apply_items` (the tile's apply rows, default
+  first and tagged `default`), each with `confirm`; a `Chosen` whose mode is
+  not offered now is dropped, and an open view is updated or closed when the
+  state moves. A pick is the user's own, delivered by Strata as a unicast
+  signal believed only from the owner of `art.calebstew.Strata.Commands`, the
+  same channel as a tile row; the control bus still has no Apply.
+- **Both frontends, on the connection owning the app id.** Strata allows one
+  connection per app id and checks it owns the name, so `palette::Server`
+  attaches beside `control::Server`: the tile thread on Strata,
+  `control::spawn`'s thread on the tray. It is one more `Ui` in `Fanout`,
+  independent of the tile's approval and of the tray fallback. With no owner of
+  Strata's commands name nothing is sent; a new owner gets the set again.
+  `attach` turns on `set_signal_match_mode(true)`, because by default the dbus
+  crate hands a signal to the *first* matching receiver only, and the tile's
+  NameOwnerChanged receiver would swallow the commands name's changes.
+- **Not pre-approved.** The module never sets
+  `programs.strata.permissions.commands`, for the same reason it never names
+  the tile. `denied` stops all `SetCommands` until it is forgotten or
+  strata-core restarts. The Inbox mutex is never held across a D-Bus call, so
+  the worker cannot wait on Strata.
+
 ## Control interface
 
 `art.calebstew.NixOSUpdateManager1` at `/art/calebstew/NixOSUpdateManager` on
@@ -701,7 +749,7 @@ on `package` only changes the binary's standalone default.
 The home module also installs a **hidden desktop entry**,
 `applications/art.calebstew.NixOSUpdateManager.desktop` (`Name=NixOS Updates`,
 `NoDisplay=true`, `Exec=` the daemon, `Icon=` the absolute path of the 64px
-application mark, `apps/nixos-update-app.png`, no `[Desktop Action]` groups), which is what the `desktop-entry` hint on
+application mark, `apps/nixos-update-app.png`, one `[Desktop Action check]`: see "Strata palette"), which is what the `desktop-entry` hint on
 every notification names, so a notification server can group them and offer
 per-app rules. It is generated in the module, not the package: the icon path is
 the icons package's, and putting that store path in the package would make a
@@ -760,7 +808,7 @@ Things that are the way they are on purpose:
   and the check phase of `nix/docs.nix` fails the build on the symptom.
 - **The mock-ups quote the code.** Every label, status line, notification
   body and CLI line in `templates/mockups/` is copied from `tray.rs`,
-  `state.rs`, `lib.rs`, `notify.rs`, `review.rs`, `strata.rs` and `client.rs`,
+  `state.rs`, `lib.rs`, `notify.rs`, `review.rs`, `strata.rs`, `palette.rs` and `client.rs`,
   around one example update (12 packages, 38 paths of 412.0 MiB, 2 local
   builds; 60 % is 23 paths and 1 build) so the numbers agree across
   surfaces. Renaming a string in the code means updating its mock-up. They are
