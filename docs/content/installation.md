@@ -82,9 +82,11 @@ lock file.
 - The `nixos-update-manager` package into `home.packages`, which is the daemon
   and the `nixos-update-review` dialog beside it — they are two binaries of one
   crate, so they can never come from different generations.
-- A `nixos-update-manager.service` user unit, `PartOf` and `WantedBy`
-  `graphical-session.target`, restarted on failure. Its `ExecStart` is the
-  daemon with every configured option spelled out as a flag.
+- An `app-art.calebstew.NixOSUpdateManager.service` user unit, `PartOf` and
+  `WantedBy` `graphical-session.target`, restarted on failure. Its `ExecStart`
+  is the daemon with every configured option spelled out as a flag. The name is
+  systemd's convention for apps, and is how the desktop portal knows which app
+  the daemon is.
 - Nothing outside your home. The privileged half of an apply is a small helper
   in the package's `libexec`, invoked through `run0` at the moment it is needed
   — or through the [system unit](#the-system-unit), if the NixOS module
@@ -149,7 +151,7 @@ Home-Manager-only setup with no NixOS module gets no such warning.
 Rebuild your home generation, then:
 
 ```bash
-systemctl --user status nixos-update-manager
+systemctl --user status app-art.calebstew.NixOSUpdateManager
 ```
 
 A tray icon appears once the daemon has a StatusNotifierItem host to register
@@ -162,7 +164,7 @@ check that it is running in your session:
 If the icon is missing, the daemon's log is the place to look:
 
 ```bash
-journalctl --user -u nixos-update-manager -f
+journalctl --user -u app-art.calebstew.NixOSUpdateManager -f
 ```
 
 The unit is bound to `graphical-session.target`. If your compositor does not

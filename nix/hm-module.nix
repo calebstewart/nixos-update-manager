@@ -320,7 +320,11 @@ in
       Icon=${cfg.iconPackage}/share/icons/hicolor/64x64/actions/nixos-update-search.png
     '';
 
-    systemd.user.services.nixos-update-manager = {
+    # systemd's naming convention for apps, `app-<AppID>.service`. It is the
+    # unit's name that xdg-desktop-portal reads the daemon's app id from, and
+    # the id must be the desktop entry's above. An alias would not do: the
+    # portal sees the unit's real name.
+    systemd.user.services."app-art.calebstew.NixOSUpdateManager" = {
       Unit = {
         Description = "NixOS update-manager tray daemon";
         PartOf = [ "graphical-session.target" ];

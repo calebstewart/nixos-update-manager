@@ -357,11 +357,11 @@ Things that are the way they are on purpose:
   failed apply.
 - **Home activation runs in a transient unit** (`systemd-run --user --wait
   --collect`), never as a child of the daemon. The new generation nearly always
-  carries a changed `nixos-update-manager.service`, and sd-switch stops every
-  changed unit before it starts any -- so when the `activate` script sat in the
-  daemon's cgroup, stopping the daemon killed the activation between those two
-  phases and left the shell, the polkit agent and the daemon itself stopped
-  with nothing to start them.
+  carries a changed `app-art.calebstew.NixOSUpdateManager.service`, and
+  sd-switch stops every changed unit before it starts any -- so when the
+  `activate` script sat in the daemon's cgroup, stopping the daemon killed the
+  activation between those two phases and left the shell, the polkit agent and
+  the daemon itself stopped with nothing to start them.
 - **The activation's output goes to `<cache_dir>/home-activation.log`, never
   `--pipe`.** The pipe's read end is the `systemd-run` client, a child of the
   daemon in its cgroup, so stopping the daemon killed it; sd-switch's next
@@ -774,6 +774,12 @@ every notification names, so a notification server can group them and offer
 per-app rules. It is generated in the module, not the package: the icon path is
 the icons package's, and putting that store path in the package would make a
 palette change recompile the crate. Users of the bare package get no entry.
+
+The user unit is `app-art.calebstew.NixOSUpdateManager.service` for the same
+identity: xdg-desktop-portal reads a caller's app id from its unit's name
+(`app-<AppID>.service`) and wants a desktop entry of that id, so the two must
+match (`checks.hm-module` asserts it). There is no alias for the old name,
+`nixos-update-manager.service`.
 
 **The application mark, `icons/app.svg`, is not a state icon.** It is the
 project's identity: the arrow on a baseline, shortened and stroked at 2.4 so
