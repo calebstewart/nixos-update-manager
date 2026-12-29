@@ -207,9 +207,13 @@ pub fn lock_changed(worktree: &Path) -> Result<bool> {
     }
 }
 
-pub fn commit_lock(worktree: &Path) -> Result<()> {
+/// Commit the worktree's `flake.lock` with `message`.
+///
+/// `--cleanup=whitespace` rather than whatever `commit.cleanup` says: `strip`
+/// would drop every line that starts with the user's comment character.
+pub fn commit_lock(worktree: &Path, message: &str) -> Result<()> {
     git(worktree, &["add", "flake.lock"])?;
-    git(worktree, &["commit", "-m", "flake: update inputs"])?;
+    git(worktree, &["commit", "--cleanup=whitespace", "-m", message])?;
     Ok(())
 }
 
@@ -428,7 +432,7 @@ pub(crate) mod tests {
         let wt = repo.parent().unwrap().join("worktree");
         ensure_worktree(&repo, &wt, "nixos-update", "trunk").unwrap();
         std::fs::write(wt.join("flake.lock"), "checked\n").unwrap();
-        commit_lock(&wt).unwrap();
+        commit_lock(&wt, "flake: update inputs").unwrap();
 
         merge_back(&repo, "nixos-update", "trunk").unwrap();
         assert_eq!(
@@ -449,7 +453,7 @@ pub(crate) mod tests {
         let wt = repo.parent().unwrap().join("worktree");
         ensure_worktree(&repo, &wt, "nixos-update", "trunk").unwrap();
         std::fs::write(wt.join("flake.lock"), "checked\n").unwrap();
-        commit_lock(&wt).unwrap();
+        commit_lock(&wt, "flake: update inputs").unwrap();
 
         merge_back(&repo, "nixos-update", "trunk").unwrap();
         assert_eq!(
@@ -474,7 +478,7 @@ pub(crate) mod tests {
         let wt = repo.parent().unwrap().join("worktree");
         ensure_worktree(&repo, &wt, "nixos-update", "trunk").unwrap();
         std::fs::write(wt.join("flake.lock"), "checked\n").unwrap();
-        commit_lock(&wt).unwrap();
+        commit_lock(&wt, "flake: update inputs").unwrap();
         git(&repo, &["checkout", "-q", "-b", "side"]).unwrap();
 
         merge_back(&repo, "nixos-update", "trunk").unwrap();
@@ -526,6 +530,20 @@ pub(crate) mod tests {
         let h = hash_object(&wt, "flake.lock").unwrap();
         commit_all(&wt, "flake: update inputs");
         assert_eq!(blob_at(&repo, "nixos-update", "flake.lock").unwrap(), h);
+    }
+
+    /// A `commit.cleanup` of `strip` is the user's, for messages they edit.
+    #[test]
+    fn commit_lock_keeps_the_message_whatever_the_cleanup_mode() {
+        let repo = scratch_repo("commit-message");
+        configure_identity(&repo);
+        git(&repo, &["config", "commit.cleanup", "strip"]).unwrap();
+        let wt = repo.parent().unwrap().join("worktree");
+        ensure_worktree(&repo, &wt, "nixos-update", "main").unwrap();
+        std::fs::write(wt.join("flake.lock"), "checked\n").unwrap();
+        let message = "subject\n\n# heading\n  a \u{2192} b\n  # c";
+        commit_lock(&wt, message).unwrap();
+        assert_eq!(git(&wt, &["log", "-1", "--format=%B"]).unwrap(), message);
     }
 
     /// The precondition of #23: the state in which `merge_back` used to

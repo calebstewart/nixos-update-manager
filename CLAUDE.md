@@ -38,6 +38,7 @@ src/
     ├── roots.rs     # eval-only package diff of systemPackages / home.packages
     ├── diff.rs      # nix store diff-closures parser
     ├── inputs.rs    # `nix flake update` stderr parser -> input changes
+    ├── message.rs   # the lock commit's message: inputs, installed packages, host
     └── tests/pipeline.rs  # the worker end to end against stand-in nix, run0, helper, systemd-run and profiles
 apply-system.sh      # privileged half, installed to libexec, run via run0 or apply-unit.sh
 apply-unit.sh        # the same half as a unit: validates the instance name, execs apply-system.sh
@@ -211,6 +212,18 @@ Things that are the way they are on purpose:
   merge would read as already done. An adopted update's input list is empty,
   because no `nix flake update` printed one. Applying one fast-forwards `main`
   to the adopted commit; nothing is committed.
+- **The lock commit says what changed, for one host.** `updater/message.rs`
+  builds the message from `PendingUpdate.inputs` and `.roots`: a subject naming
+  the top-level inputs (72 columns, nixpkgs first, the rest counted), an
+  `Inputs:` section, and the directly installed packages under `Packages on
+  <host>:`. Roots, not the closure diff, whose rows are mostly noise in a
+  history; the host is named because several can share the repository and the
+  list is only true of the one that commits. The format is fixed, with no
+  option. It is a pure function that cannot fail: anything unknown is a line or
+  a section less, down to `flake: update inputs`. The commit passes
+  `--cleanup=whitespace` so a user's `commit.cleanup=strip` cannot drop lines.
+  Never parse the message back: `is_update_merge` goes by content. Adopted
+  updates are someone else's commit and keep its message.
 - **`autoPush` pushes right after the merge, before home activation**, for the
   same reason the merge goes there. No `+` on the refspec, so it is
   fast-forward only. A failure is a caveat on "Update applied", like a failed

@@ -49,7 +49,9 @@ the action for the stage it is in.
    The system half runs through `run0`, so the privilege prompt is the
    desktop's own polkit agent. Once applied, the lock bump is fast-forwarded
    from the update branch into `main`, so the checkout ends up exactly as if
-   you had run `nix flake update` and committed it yourself.
+   you had run `nix flake update` and committed it yourself. The commit
+   message lists the inputs that moved and the installed packages that changed
+   on this host.
 
 Between stages the update is persisted, so a daemon restart, a re-check that
 finds nothing new, or a reboot leaves it where it was.

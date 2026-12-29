@@ -90,6 +90,27 @@ checkout on `branch` under `~/.cache/nixos-update-manager/worktree`, runs
 lock bump is fast-forwarded from `branch` into `mainBranch` (`main` unless you set it), leaving the checkout as
 if you had updated and committed it yourself.
 
+The commit message says what the update changed:
+
+```text
+flake: update nixpkgs, home-manager
+
+Inputs:
+  home-manager: 1a2b3c4 (2026-12-01) → 5d6e7f8 (2026-12-20)
+  nixpkgs:      801bef6 (2026-12-10) → 56c02bc (2026-12-26)
+  (3 transitive inputs also changed)
+
+Packages on desktop:
+  firefox 141.0 → 142.0
+  ripgrep 14.1.1 → 15.0.0
+  + btop 1.4.0
+```
+
+The packages are the ones your configuration installs directly
+(`environment.systemPackages` and `home.packages`), `+` for one that is new and
+`-` for one that is gone. They are listed under the host that applied the
+update, because another host on the same repository may install others.
+
 Checks and builds therefore never wait for a clean checkout: uncommitted work
 is simply not in the update. The risk is narrower, and it is at apply time. If
 the running system was not built from committed `main`, applying an update
