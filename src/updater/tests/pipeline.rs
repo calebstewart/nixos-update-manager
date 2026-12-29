@@ -1356,6 +1356,22 @@ fn a_full_apply_switches_merges_then_activates_home() {
     assert_eq!(s.link("system-profile"), s.store.join("system-new"));
     assert_eq!(s.home_profile(), s.store.join("home-new"));
     assert_eq!(main_lock(&worker), lock);
+    assert_eq!(
+        git::git(&worker.cfg.flake, &["log", "-1", "--format=%B", "main"]).unwrap(),
+        format!(
+            "\
+flake: update nixpkgs
+
+Inputs:
+  nixpkgs: 801bef6 (2026-08-20) \u{2192} 56c02bc (2026-09-04)
+
+Packages on {}:
+  eza 0.23.5 \u{2192} 0.23.6
+  firefox 154.0 \u{2192} 155.0
+  + fresh 1.0",
+            worker.cfg.host
+        )
+    );
     assert_eq!(s.count("activate main-lock=updated"), 1);
     assert!(!worker.cfg.state_file().exists());
 }

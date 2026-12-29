@@ -2,6 +2,7 @@ mod boot;
 mod diff;
 mod git;
 mod inputs;
+mod message;
 mod nix;
 mod plan;
 mod progress;
@@ -1695,6 +1696,7 @@ impl Worker {
             &self.cfg.worktree(),
             &self.cfg.branch,
             &self.cfg.main_branch,
+            &self.cfg.host,
             p,
         )
     }
@@ -1778,7 +1780,8 @@ fn apply_refusal(
     ))
 }
 
-/// Commit the update's lock on `branch` and fast-forward `main` to it. An
+/// Commit the update's lock on `branch`, saying what it changes on `host`
+/// ([`message::lock_commit`]), and fast-forward `main` to it. An
 /// adopted update's lock is already committed: `main` is fast-forwarded to
 /// the adopted commit.
 fn merge_lock(
@@ -1786,6 +1789,7 @@ fn merge_lock(
     worktree: &Path,
     branch: &str,
     main: &str,
+    host: &str,
     p: &PendingUpdate,
 ) -> Result<()> {
     // An adopted update is a commit, not a lock: the branch must still be on
@@ -1799,7 +1803,7 @@ fn merge_lock(
         }
     }
     if git::lock_changed(worktree)? {
-        git::commit_lock(worktree)?;
+        git::commit_lock(worktree, &message::lock_commit(&p.inputs, &p.roots, host))?;
     }
     // Whatever is about to land on main -- or already has -- must be the
     // update's lock. A worktree reset by a later check leaves the branch
@@ -2421,7 +2425,7 @@ mod tests {
     #[test]
     fn merging_the_checked_lock_fast_forwards_main_to_it() {
         let (repo, wt, p) = checked_update("merge-ok");
-        merge_lock(&repo, &wt, "nixos-update", "main", &p).unwrap();
+        merge_lock(&repo, &wt, "nixos-update", "main", "test-host", &p).unwrap();
         assert_eq!(
             git::blob_at(&repo, "main", "flake.lock").unwrap(),
             p.lock_hash
@@ -2433,7 +2437,7 @@ mod tests {
     #[test]
     fn merging_into_a_main_branch_of_another_name() {
         let (repo, wt, p) = checked_update_on("merge-trunk", "trunk");
-        merge_lock(&repo, &wt, "nixos-update", "trunk", &p).unwrap();
+        merge_lock(&repo, &wt, "nixos-update", "trunk", "test-host", &p).unwrap();
         assert_eq!(
             git::blob_at(&repo, "trunk", "flake.lock").unwrap(),
             p.lock_hash
@@ -2447,7 +2451,7 @@ mod tests {
         let (repo, wt, p) = checked_update("merge-reset");
         git::ensure_worktree(&repo, &wt, "nixos-update", "main").unwrap();
         let main_before = git::rev_parse(&repo, "main").unwrap();
-        assert!(merge_lock(&repo, &wt, "nixos-update", "main", &p).is_err());
+        assert!(merge_lock(&repo, &wt, "nixos-update", "main", "test-host", &p).is_err());
         assert_eq!(git::rev_parse(&repo, "main").unwrap(), main_before);
     }
 
@@ -2455,11 +2459,20 @@ mod tests {
     #[test]
     fn merging_twice_is_not_an_error() {
         let (repo, wt, p) = checked_update("merge-twice");
-        merge_lock(&repo, &wt, "nixos-update", "main", &p).unwrap();
-        merge_lock(&repo, &wt, "nixos-update", "main", &p).unwrap();
+        merge_lock(&repo, &wt, "nixos-update", "main", "test-host", &p).unwrap();
+        merge_lock(&repo, &wt, "nixos-update", "main", "test-host", &p).unwrap();
         assert_eq!(
             git::blob_at(&repo, "main", "flake.lock").unwrap(),
             p.lock_hash
+        );
+        // One commit on top of the checked main, not one per attempt.
+        assert_eq!(
+            git::git(
+                &repo,
+                &["rev-list", "--count", &format!("{}..main", p.main_rev)]
+            )
+            .unwrap(),
+            "1"
         );
     }
 
@@ -2469,7 +2482,7 @@ mod tests {
         std::fs::write(wt.join("flake.lock"), "other\n").unwrap();
         commit_all(&wt, "someone else's bump");
         let main_before = git::rev_parse(&repo, "main").unwrap();
-        assert!(merge_lock(&repo, &wt, "nixos-update", "main", &p).is_err());
+        assert!(merge_lock(&repo, &wt, "nixos-update", "main", "test-host", &p).is_err());
         assert_eq!(git::rev_parse(&repo, "main").unwrap(), main_before);
     }
 
@@ -2479,7 +2492,7 @@ mod tests {
     fn main_on_the_update_s_own_merge_is_merged() {
         let (repo, wt, p) = checked_update("main-at-merged");
         assert_eq!(main_at(&repo, "main", &p).unwrap(), MainAt::Checked);
-        merge_lock(&repo, &wt, "nixos-update", "main", &p).unwrap();
+        merge_lock(&repo, &wt, "nixos-update", "main", "test-host", &p).unwrap();
         assert_eq!(main_at(&repo, "main", &p).unwrap(), MainAt::Merged);
     }
 
@@ -2498,7 +2511,7 @@ mod tests {
     #[test]
     fn main_moving_past_the_update_s_merge_is_moved() {
         let (repo, wt, p) = checked_update("main-at-past");
-        merge_lock(&repo, &wt, "nixos-update", "main", &p).unwrap();
+        merge_lock(&repo, &wt, "nixos-update", "main", "test-host", &p).unwrap();
         std::fs::write(repo.join("other.txt"), "moved\n").unwrap();
         commit_all(&repo, "main moves on");
         assert_eq!(main_at(&repo, "main", &p).unwrap(), MainAt::Moved);
@@ -2521,7 +2534,7 @@ mod tests {
     fn an_adopted_commit_is_merged_by_fast_forwarding_main_to_it() {
         let (repo, wt, p) = adopted_config_change("merge-adopted");
         assert!(worktree_has_update_lock(&repo, &wt, &p).unwrap());
-        merge_lock(&repo, &wt, "nixos-update", "main", &p).unwrap();
+        merge_lock(&repo, &wt, "nixos-update", "main", "test-host", &p).unwrap();
         assert_eq!(
             git::rev_parse(&repo, "main").unwrap(),
             *p.adopted.as_ref().unwrap()
@@ -2537,7 +2550,7 @@ mod tests {
         git::ensure_worktree(&repo, &wt, "nixos-update", "main").unwrap();
         let main_before = git::rev_parse(&repo, "main").unwrap();
         assert!(!worktree_has_update_lock(&repo, &wt, &p).unwrap());
-        assert!(merge_lock(&repo, &wt, "nixos-update", "main", &p).is_err());
+        assert!(merge_lock(&repo, &wt, "nixos-update", "main", "test-host", &p).is_err());
         assert_eq!(git::rev_parse(&repo, "main").unwrap(), main_before);
     }
 
