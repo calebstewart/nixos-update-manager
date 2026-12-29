@@ -1563,11 +1563,11 @@ impl Worker {
     ///
     /// It runs as a transient user unit, not as a child of this process. The
     /// generation being activated usually carries a changed
-    /// `nixos-update-manager.service` (a new daemon binary at the least),
-    /// and sd-switch stops every changed unit before it starts any. Stopping
-    /// this unit kills its whole cgroup, and with the script in it the
-    /// activation died between those two phases: the shell, the polkit agent
-    /// and the daemon itself were stopped and nothing started them again.
+    /// `app-art.calebstew.NixOSUpdateManager.service` (a new daemon binary at
+    /// the least), and sd-switch stops every changed unit before it starts
+    /// any. Stopping this unit kills its whole cgroup, and with the script in
+    /// it the activation died between those two phases: the shell, the polkit
+    /// agent and the daemon itself were stopped and nothing started them again.
     ///
     /// In its own unit the script outlives the daemon. This process may still
     /// be stopped before it returns, in which case the outcome is lost here

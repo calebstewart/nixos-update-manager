@@ -113,7 +113,7 @@ fn read_request() -> anyhow::Result<ReviewRequest> {
         bail!(
             "review protocol mismatch: daemon sent v{}, this dialog speaks v{}. \
              The running daemon predates this build; run \
-             `systemctl --user restart nixos-update-manager` and review again.",
+             `systemctl --user restart app-art.calebstew.NixOSUpdateManager` and review again.",
             request.version,
             PROTOCOL_VERSION
         );

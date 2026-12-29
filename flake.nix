@@ -177,9 +177,7 @@
                 && cases.on.frontend == "strata"
                 && cases.on.terminal == stubTerminal
                 && cases.on.terminalArgs == [ "-e" ];
-              # The hidden entry carries exactly one action, Check: the palette
-              # commands supply the rest, and Strata lists duplicates twice.
-              entry =
+              enabled =
                 (lib.evalModules {
                   modules = [
                     homeModule
@@ -194,14 +192,24 @@
                       };
                     }
                   ];
-                }).config.xdg.dataFile."applications/art.calebstew.NixOSUpdateManager.desktop".text;
+                }).config;
+              # The hidden entry carries exactly one action, Check: the palette
+              # commands supply the rest, and Strata lists duplicates twice.
+              entry = enabled.xdg.dataFile."applications/art.calebstew.NixOSUpdateManager.desktop".text;
               entryOk =
                 lib.hasInfix "\nActions=check;\n" entry
                 && lib.hasInfix "[Desktop Action check]\nName=Check for updates\nExec=" entry
                 && builtins.length (lib.splitString "[Desktop Action " entry) == 2
                 && lib.hasInfix " check\n" entry;
+              # xdg-desktop-portal takes the daemon's app id from the unit's
+              # name and looks for a desktop entry of that id.
+              appIds = map (file: lib.removeSuffix ".desktop" (baseNameOf file)) (
+                lib.attrNames enabled.xdg.dataFile
+              );
+              unitOk = lib.attrNames enabled.systemd.user.services == map (id: "app-${id}") appIds;
             in
             assert lib.assertMsg entryOk "hm-module: the desktop entry's actions are not just Check";
+            assert lib.assertMsg unitOk "hm-module: the user unit is not named app-<desktop entry id>";
             assert lib.assertMsg ok "hm-module: the Strata defaults do not follow programs.strata.enable";
             pkgs.runCommand "nixos-update-manager-hm-module" { } "touch $out";
 
